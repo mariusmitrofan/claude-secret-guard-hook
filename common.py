@@ -60,7 +60,7 @@ CREDENTIAL_FILES = [
     "secrets.yml", "secrets.yaml",
     "secrets.*.yaml", "secrets.*.yml", "secrets-*.yaml", "secrets-*.yml",
     # Terraform / OpenTofu: state holds every resource attribute in plain text
-    "[!.]*.tfstate", "[!.]*.tfstate.backup", "[!.]*.tfvars", "[!.]*.tfvars.json", "credentials.tfrc.json",
+    "[!.]*.tfstate", "[!.]*.tfstate.backup", "[!.]*.tfstate.*.backup", "[!.]*.tfvars", "[!.]*.tfvars.json", "credentials.tfrc.json",
     ".terraformrc",
     ".mcp.json",         # MCP server definitions carry tokens in env / headers
     "kubeconfig", "[!.]*.kubeconfig",
@@ -417,14 +417,73 @@ def _skippable(dirpath, name, grep):
         return True
 
 
-def find_protected(root: str, max_depth: int = 6, max_entries: int = 50000, grep: bool = False):
+class ScanTruncated(Exception):
+    """The Grep pre-scan hit its entry cap: files beyond it were not checked, so the caller must not say "clean"."""
+
+
+def scan_cap(max_entries=None) -> int:
+    """Entry cap of a pre-scan (SECRET_GUARD_MAX_ENTRIES lowers or raises the 50000 default)."""
+    if max_entries:
+        return max_entries
+    try:
+        return int(os.environ.get("SECRET_GUARD_MAX_ENTRIES") or 50000)
+    except ValueError:
+        return 50000
+
+
+def _git_listing(root, cap):
+    """What git sees under root: tracked + untracked files that are not ignored, plus ignored files outside
+    ignored dirs (a gitignored .env is exactly where secrets live; an ignored node_modules/ is not searched
+    by rg, so it is not listed). Relative names, or None when root is not usable git territory."""
+    try:
+        if _git(["check-ignore", "-q", "--", "."], root).returncode != 1:
+            return None  # not a work tree, or root itself is ignored: walk it
+        out = []
+        for extra in (["--cached", "--others", "--exclude-standard"], ["--others", "--ignored", "--exclude-standard", "--directory"]):
+            r = _git(["ls-files", "-z", *extra], root)
+            if r.returncode != 0:
+                return None
+            out += [n for n in r.stdout.split("\0") if n]
+            if len(out) > cap:
+                raise ScanTruncated(root)
+        return out
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _grep_prescan(root, cap):
+    """find_protected(grep=True) inside git: judge the listing; nested repos / submodules (dirs) are walked."""
+    listing = _git_listing(root, cap)
+    if listing is None:
+        return None
+    found, seen = [], len(listing)
+    for name in dict.fromkeys(listing):
+        full = os.path.join(root, name)
+        if name.endswith("/") or (os.path.isdir(full) and not os.path.islink(full)):
+            if name.endswith("/") and _git(["check-ignore", "-q", "--", name], root).returncode == 0:
+                continue  # an ignored dir collapsed by --directory
+            sub = find_protected(full, grep=True, max_entries=cap - seen + 1)
+            found += list(sub)
+        elif is_protected(full):
+            found.append(full)
+    return found
+
+
+def find_protected(root: str, max_depth: int = 6, max_entries: int = None, grep: bool = False):
     """Yield protected files under root (shallow, skipping heavy dirs). grep=True is the Grep tool's
-    pre-scan: no depth limit, and SKIP_DIRS entries are only pruned when git ignores them."""
+    pre-scan: no depth limit, git decides what is searched, and exceeding the cap raises ScanTruncated
+    (fail closed) instead of silently ending the scan."""
     root = os.path.abspath(os.path.expanduser(root))
     if os.path.isfile(root):
         if is_protected(root):
             yield root
         return
+    cap = scan_cap(max_entries)
+    if grep:
+        listed = _grep_prescan(root, cap)
+        if listed is not None:
+            yield from listed
+            return
     base_depth = root.rstrip("/").count("/")
     seen = 0
     for dirpath, dirnames, filenames in os.walk(root):
@@ -432,7 +491,9 @@ def find_protected(root: str, max_depth: int = 6, max_entries: int = 50000, grep
         dirnames[:] = [d for d in dirnames if not _skippable(dirpath, d, grep) and (grep or depth < max_depth)]
         for f in filenames:
             seen += 1
-            if seen > max_entries:
+            if seen > cap:
+                if grep:
+                    raise ScanTruncated(root)
                 return
             p = os.path.join(dirpath, f)
             if is_protected(p):

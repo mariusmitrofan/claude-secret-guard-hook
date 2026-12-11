@@ -27,7 +27,7 @@ import sys
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
-from common import (CANONICAL_NAMES, KNOWN_TOKENS, committed_has_secret,  # noqa: E402
+from common import (CANONICAL_NAMES, KNOWN_TOKENS, ScanTruncated, committed_has_secret, scan_cap,  # noqa: E402
                     dirty_tracked_protected, find_protected, git_config_bool, is_config_file, is_protected, is_secret,
                     is_secret_path, is_strict, load_config, mention_forms, mentioned_protected, resolves_to_secret,
                     rev_in_stash, stash_protected, tracked_clean, trusted_code, ignored_bin_script)
@@ -115,7 +115,12 @@ def check_grep(ti, cwd):
     gtype = (ti.get("type") or "").lower()
     if gtype and gtype not in GREP_TYPES:
         allow()  # protected files never belong to other rg types
-    candidates = list(find_protected(path, grep=True))
+    try:
+        candidates = list(find_protected(path, grep=True))
+    except ScanTruncated:
+        # files past the cap were not looked at: "nothing found" would be a guess
+        deny("this directory is too large to check for protected secrets files before searching it. "
+             "Search a narrower `path`, or use `glob` / `type`.")
     if gtype:
         candidates = [c for c in candidates if c.endswith(GREP_TYPES[gtype])]
     glob = ti.get("glob")
@@ -586,6 +591,16 @@ def cli_violation(cmd, segs):
     return next(filter(None, (cli_prints(s, nest=fed) for s in segs)), None)
 
 
+PWD_VAR = re.compile(r"\$(?:PWD\b|\{PWD\})")
+HOME_VAR = re.compile(r"\$(?:HOME\b|\{HOME\})")
+
+
+def expand_path(word, cwd):
+    """Absolute path a (normalized) word names from cwd: ~ , $PWD and $HOME are what the shell would substitute."""
+    word = HOME_VAR.sub(os.path.expanduser("~"), PWD_VAR.sub(cwd, word))
+    return os.path.join(cwd, os.path.expanduser(word))
+
+
 def glob_hits_protected(token, cwd, local):
     if not re.search(r"[*?\[]", token):
         return False
@@ -595,10 +610,10 @@ def glob_hits_protected(token, cwd, local):
     # credential files / custom patterns: look at what the glob really expands to
     if local and not re.search(r"[$`]", token):
         try:
-            hits = globmod.glob(os.path.join(cwd, os.path.expanduser(normalize(token))))[:2000]
+            hits = globmod.glob(expand_path(normalize(token), cwd))[:2000]
         except (OSError, re.error):
             return False
-        return any(is_secret(h) for h in hits if os.path.isfile(h))
+        return any(is_secret_path(h) for h in hits if os.path.isfile(h))  # `note*` -> notes.txt -> .env
     return False
 
 
@@ -650,13 +665,13 @@ def word_is_secret(word, prog, cwd, local, repos=None):
     if any(is_strict(n) for n in names):
         if not local or " " in w:
             return True
-        return not tracked_clean(os.path.join(cwd, os.path.expanduser(_strip_opt(w))))
+        return not tracked_clean(expand_path(_strip_opt(w), cwd))
     # credential files / custom patterns: only if such a file really exists here
     if not local:
         return True
     forms = [f for f in mention_forms(w) if f in names or is_protected(f) or os.path.basename(f) in names]
     for f in forms + [_strip_opt(w)]:
-        full = os.path.join(cwd, os.path.expanduser(f))
+        full = expand_path(f, cwd)
         if os.path.lexists(full) and is_protected(full) and not tracked_clean(full):
             return True
     return False
@@ -665,7 +680,21 @@ def word_is_secret(word, prog, cwd, local, repos=None):
 def word_links_secret(word, cwd):
     """A word naming an innocuous-looking path that resolves (symlink) to a secret file."""
     w = _strip_opt(normalize(word).lstrip("<>"))
-    return bool(w) and not w.startswith("-") and resolves_to_secret(os.path.join(cwd, os.path.expanduser(w)))
+    return bool(w) and not w.startswith("-") and resolves_to_secret(expand_path(w, cwd))
+
+
+CODE_PATH = re.compile(r"[\w@%+./~-]+")
+
+
+def code_links_secret(code, dirs):
+    """A path-like string in code (inline -c/-e, heredoc or script source) naming a symlink that resolves to a
+    secret: `open('notes.txt')` with notes.txt -> .env. The link's own name never mentions a protected name."""
+    for lit in list(dict.fromkeys(CODE_PATH.findall(PWD_VAR.sub(dirs[0], code))))[:2000]:
+        for d in dirs:
+            full = expand_path(lit, d)
+            if os.path.lexists(full) and resolves_to_secret(full):
+                return lit
+    return None
 
 
 CREATE_PROGS = {"cp", "install"}  # last argument is the destination
@@ -703,6 +732,64 @@ def credential_use(seg, k, prog):
     if prog == "openssl" and len(seg) > 1 and seg[1] in ("x509", "verify", "crl") and prev == "-in":
         return True
     return False
+
+
+GREP_VALUE_FLAGS = {"-e", "-f", "-m", "-A", "-B", "-C", "-d", "-D", "--max-count", "--regexp", "--file"}
+GREP_GLOB_FLAGS = ("--exclude", "--include", "--exclude-dir")
+
+
+def _grep_operands(args):
+    """(paths, {--exclude|--include|--exclude-dir: [globs]}, pattern given by -e/-f) of a grep command line."""
+    pos, globs, has_pat, i = [], {f: [] for f in GREP_GLOB_FLAGS}, False, 0
+    while i < len(args):
+        a, i = args[i], i + 1
+        flag, eq, val = a.partition("=")
+        if flag in GREP_GLOB_FLAGS:
+            if not eq and i < len(args):
+                val, i = args[i], i + 1
+            globs[flag].append(val)
+        elif flag in GREP_VALUE_FLAGS or re.match(r"-[a-zA-Z]*[efmABCdD]$", a):
+            has_pat = has_pat or flag in ("-e", "-f", "--regexp", "--file") or a[-1] in "ef"
+            i += 0 if eq else 1
+        elif not a.startswith("-"):
+            pos.append(a)
+    return (pos if has_pat else pos[1:]), globs, has_pat
+
+
+def recursive_grep_violation(args, cwd, local):
+    """Reason a recursive grep would print a secret. Without a local tree to look at: any --exclude is trusted
+    (as before). Locally the tree is walked the way grep would (-R follows symlinks, -r does not) and judged:
+    a secret not covered by --exclude / --include (or a link to one: `notes.txt -> .env.local`) denies;
+    a tree without secrets is fine. An unfinished walk (cap) denies."""
+    paths, globs, _ = _grep_operands(args)
+    msg = ("recursive grep would include .env / parameters.yml. Use the Grep tool, or add "
+           "--exclude='.env*' --exclude='parameters*.yml'.")
+    if not local:
+        return None if globs["--exclude"] else msg
+    deref = any(re.match(r"^-[a-zA-Z]*R", t) or t == "--dereference-recursive" for t in args)
+    roots = [expand_path(normalize(p), cwd) for p in paths] if paths else [cwd]
+    cap, seen, visited = scan_cap(), 0, set()
+    for root in filter(os.path.isdir, roots):
+        for dp, dns, fns in os.walk(root, followlinks=deref):
+            real = os.path.realpath(dp)
+            visited.add(real)
+            dns[:] = [d for d in dns if d != ".git" and not any(fnmatch.fnmatch(d, g) for g in globs["--exclude-dir"])
+                      and os.path.realpath(os.path.join(dp, d)) not in visited]
+            for f in fns:
+                seen += 1
+                p = os.path.join(dp, f)
+                if seen > cap:
+                    return "this tree is too large to check for protected secrets files before a recursive grep. Use the Grep tool."
+                if os.path.islink(p) and not deref:
+                    continue  # grep -r does not follow links met while recursing
+                if any(fnmatch.fnmatch(f, g) for g in globs["--exclude"]):
+                    continue
+                if globs["--include"] and not any(fnmatch.fnmatch(f, g) for g in globs["--include"]):
+                    continue
+                if is_secret_path(p):
+                    return (f"recursive grep would include {os.path.relpath(p, cwd)}, a protected secrets file "
+                            f"(or a link to one). Use the Grep tool, or --exclude it.")
+    return None
 
 
 def script_of(seg, idx):
@@ -766,6 +853,9 @@ def script_violation(path, cwd, depth):
             return f"script {name} reads environment variables (which hold secrets from .env / env_file)"
     elif ENV_READ_RE.search(src):
         return f"script {name} reads environment variables (which hold secrets from .env / env_file)"
+    lit = code_links_secret(src, [cwd, os.path.dirname(path)])
+    if lit:
+        return f"script {name} reads {lit}, a symlink to a protected secrets file"
     names = mentioned_protected(src, cwd)
     for n in names:
         if is_strict(n):
@@ -848,14 +938,18 @@ def bash_violation(raw, cwd, depth=0):
         linked = [w for w in words if local and word_links_secret(w, cwd)]
         if linked:
             return f"{linked[0]} is a symlink to a protected secrets file. {HELP}"
+        if local and INTERPRETER.match(prog):
+            lit = next(filter(None, (code_links_secret(w, [cwd]) for w in words if re.search(r"[\s(]", w))), None)
+            if lit:
+                return f"inline code reads {lit}, a symlink to a protected secrets file. {HELP}"
         globbed = [t for t in words if glob_hits_protected(t, cwd, local)]
         if globbed:
             return (f"the glob {globbed[0]!r} could expand to a protected secrets file (e.g. .env, parameters.yml, "
                     f"a private key). Use a narrower pattern or exclude them. {HELP}")
         if prog in ("grep", "egrep", "fgrep") and any(re.match(r"^-[a-zA-Z]*[rR]", t) or t in ("--recursive", "--dereference-recursive") for t in seg):
-            if not any(t.startswith("--exclude") for t in seg):
-                return ("recursive grep would include .env / parameters.yml. Use the Grep tool, or add "
-                        "--exclude='.env*' --exclude='parameters*.yml'.")
+            r = recursive_grep_violation(seg[idx + 1:], cwd, local)
+            if r:
+                return r
         if prog in ("rg", "ag", "ack") and any(t in ("--hidden", "-uu", "-uuu", "--no-ignore", "-u", "-.") for t in seg):
             return "this search includes hidden/ignored files such as .env. Use the Grep tool."
         # scripts written by the agent: scan them before they run
