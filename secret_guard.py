@@ -492,6 +492,8 @@ K8S_VALUE_FLAGS = {"-n", "--namespace", "-l", "--selector", "-o", "--output", "-
                    "--as-group", "--field-selector", "--sort-by", "--chunk-size", "--request-timeout", "--token",
                    "--cache-dir", "--certificate-authority", "--client-certificate", "--client-key"}
 K8S_SECRET_OUT = re.compile(r"(?:ya?ml|json|go-template|template|custom-columns)")  # -o name / wide / describe are fine
+VAULT_VALUE_FLAGS = {"address", "agent-address", "ca-cert", "ca-path", "client-cert", "client-key", "namespace", "ns",
+                     "format", "header", "mfa", "tls-server-name", "wrap-ttl", "log-level", "log-format", "field"}
 PS_VALUE_FLAGS = "CpoOuUgGtsq"
 PS_LONG_VALUE_FLAGS = {"--sort", "--pid", "--ppid", "--user", "--group", "--tty", "--sid", "--format", "--cols",
                        "--columns", "--width", "--lines", "--rows"}
@@ -525,7 +527,14 @@ def _kubectl_prints(args):
 
 
 def _vault_prints(args):
-    pos = [a for a in args if not a.startswith("-")]
+    pos, skip = [], False
+    for a in args:  # `vault -namespace ns read x`: the value of a global flag is not the subcommand
+        if skip:
+            skip = False
+        elif a.startswith("-"):
+            skip = "=" not in a and a.lstrip("-") in VAULT_VALUE_FLAGS
+        else:
+            pos.append(a)
     start = 1 if pos and re.search(r"[/:.]", pos[0]) else 0  # `vault -address http://v:8200 read ...`
     cmd = pos[start:start + 2]
     if cmd[:1] == ["read"] or cmd in (["kv", "get"], ["print", "token"]):
@@ -542,6 +551,20 @@ def _ps_prints(args):
             skip = a in PS_LONG_VALUE_FLAGS or (not a.startswith("--") and a[-1] in PS_VALUE_FLAGS)
         elif re.fullmatch(r"[a-zA-Z]*e[a-zA-Z]*", a):  # BSD-style option letters: `ps e`, `ps aux e`, `ps ewwp 1`
             return "`ps e` shows every process's environment"
+    return None
+
+
+def _jq_filter_pos(args):
+    """Index in args of jq's filter (its first non-option argument), or None when the program comes from -f / a file."""
+    i = 0
+    while i < len(args):
+        a, i = args[i], i + 1
+        if a in ("-f", "--from-file") or re.fullmatch(r"-[a-zA-Z]*f[a-zA-Z]*", a):
+            return None
+        if a in JQ_VALUE_ARGS:
+            i += JQ_VALUE_ARGS[a]
+        elif not a.startswith("-") or a == "-":
+            return i - 1
     return None
 
 
@@ -587,6 +610,14 @@ def _nested_cli(text, depth, nest=False):
     return next(filter(None, (cli_prints(s, depth + 1, nest) for s in segs)), None)
 
 
+def _compose_subcommand(before):
+    """The words before a `ps` are `docker [compose] [opts]` / `docker-compose [opts]`: ps lists containers, no exec / run."""
+    for j in range(len(before) - 1, -1, -1):
+        if os.path.basename(before[j]) in ("docker", "docker-compose", "podman", "podman-compose"):
+            return not any(w in ("exec", "run", "--") or os.path.basename(w) in CLI_WRAPPERS for w in before[j + 1:])
+    return False
+
+
 def cli_prints(seg, depth=0, nest=False):
     """Reason if this segment runs kubectl / vault / ps / jq in a form that prints secrets. The tool counts when it is
     the program or follows a wrapper (sudo, docker exec, ssh, xargs, sh -c ...); words inside other strings are only
@@ -601,7 +632,7 @@ def cli_prints(seg, depth=0, nest=False):
         return r
     for k, t in enumerate(seg):
         name = os.path.basename(t)
-        if name in TOKEN_CLIS and (k == idx or wrap):
+        if name in TOKEN_CLIS and (k == idx or wrap) and not (name == "ps" and _compose_subcommand(seg[:k])):
             r = TOKEN_CLIS[name](seg[k + 1:])
             if r:
                 return r
@@ -962,6 +993,8 @@ def bash_violation(raw, cwd, depth=0):
             continue
         skip = {k for k, t in enumerate(seg) if mentioned_protected(normalize(t), cwd)
                 and (creates_new_file(t, seg, k, prog, cwd, local) or credential_use(seg, k, prog))}
+        if prog == "jq" and (fk := _jq_filter_pos(seg[idx + 1:])) is not None:
+            skip.add(idx + 1 + fk)  # jq's filter is code (`.env` is a field), not a file name; -f's file stays checked
         words = [t for k, t in enumerate(seg) if k not in skip and t in words]
         repos = [c.repo for c in _git_calls(seg, *states[n])] if prog == "git" else None
         secret_words = [w for w in words if mentioned_protected(normalize(w), cwd)

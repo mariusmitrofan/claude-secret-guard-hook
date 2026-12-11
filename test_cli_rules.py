@@ -80,6 +80,10 @@ DENY = [
     # a heredoc body is code for a shell / interpreter, data for cat
     "bash <<EOF\nvault read secret/x\nEOF", "cat <<EOF | bash\nvault read secret/x\nEOF",
     "docker exec -i c sh <<EOF\nps e\nEOF",
+    # r0:F10: vault global flags take a value; compose exec/run still run a real ps; jq's file arguments are still read
+    "vault -namespace ns kv get secret/x", "vault -namespace ns read secret/x", "vault -format json read secret/x",
+    "docker compose exec web ps e", "docker-compose run web ps eww", "docker compose -f a.yml exec web ps e",
+    "jq . .env", "jq .a .env", "jq -f .env data.json", "jq -n --arg a b . .env", "jq -f prog.jq .env",
 ]
 ALLOW = [
     "op read op://vault/db/password | envctl set .env DB_PASSWORD --stdin",
@@ -112,6 +116,9 @@ ALLOW = [
     "ps -C redis", "ps -u deploy", "ps -o pid,comm -p 1", "ps -fu deploy", "ps -eo pid,cmd", "ps aux --sort=-pcpu",
     "ps -p 1 -o comm", "kubectl exec p -- ps aux",
     "vault kv metadata get secret/x", "vault status -address=http://v:8200", "vault kv list secret/", "vault list read",
+    "docker compose ps web", "docker-compose ps service", "docker compose -f a.yml ps web", "docker ps -a",
+    "vault -namespace ns status", "vault -namespace ns kv list secret/", "vault status -namespace ns",
+    "jq .env file.json", "jq --arg a b .env f.json", "jq -r .env f.json", "jq '.env | keys' f.json",
     "jq --arg env prod .a f.json", "jq '.[] | select(.name == \"env\")' f.json", "jq '{env: .x}' f.json",
     "jq -n --arg k env '$k'", "jq '.a | env_name' f.json",
     "cat <<EOF > notes.md\nvault read secret/x\nps e\nenv\nprintenv\nEOF",
