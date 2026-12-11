@@ -1294,8 +1294,8 @@ def git_call_violation(call):
         dirty = ["(unknown repository)"] if call.repo is None else dirty_tracked_protected(call.repo, specs)
         if dirty:
             return (f"committed secrets file(s) with local changes: {', '.join(dirty[:5])}; this output could "
-                    "reveal them. Append exclusions, e.g.: -- . ':!**/.env*' ':!**/parameters*.yml' "
-                    "(or use --stat / --name-only).")
+                    "reveal them. Append exclusions, e.g.: -- . ':!.env*' ':!**/.env*' ':!parameters*.yml' "
+                    "':!**/parameters*.yml' (or use --stat / --name-only).")
     if call.repo is None:
         touches = True  # repository unknown: no object id can be judged against its stash, so fail closed
     elif touches is None:
@@ -1304,7 +1304,7 @@ def git_call_violation(call):
         files = ["(unknown repository)"] if call.repo is None else stash_protected(call.repo, specs)
         if files:
             return (f"stash entries touch secrets file(s): {', '.join(files[:5])}; this output could reveal them. "
-                    "Use --stat / --name-only, or append exclusions, e.g.: -- . ':!**/.env*'.")
+                    "Use --stat / --name-only, or append exclusions, e.g.: -- . ':!.env*' ':!**/.env*'.")
     return None
 
 

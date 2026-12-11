@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Git policy tests: byte-exact 'committed and unchanged' (#2) and stash leaks (#3)."""
-import os, shutil, subprocess, sys, tempfile
+import os, re, shutil, subprocess, sys, tempfile
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import test_secret_guard as t
 
@@ -257,6 +257,32 @@ def test_unparseable(base):
     t.check("stash with .env + unparseable: --stat allowed", h("git log --stat --all # isn't") == "allow")
 
 
+def test_suggested_exclusions(base):
+    """r0:F7: the exclusions the deny message suggests must really hide a top-level protected file from git."""
+    import json, shlex
+    d = new_repo(base, "suggest")
+    write(f"{d}/.env", "APP_ENV=dev\n")
+    write(f"{d}/parameters.yml", "a: 1\n")
+    git(d, "add", "-A"); git(d, "commit", "-qm", "init")
+    write(f"{d}/.env", f"APP_ENV=dev\nDB_PASSWORD={t.SENTINEL}\n")
+    write(f"{d}/parameters.yml", f"a: {t.SENTINEL}\n")
+    for sub in ("diff", "grep -e ."):
+        cmd = f"git {sub}"
+        p = subprocess.run([sys.executable, t.HOOK], input=json.dumps({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": d}),
+                           capture_output=True, text=True)
+        reason = json.loads(p.stdout)["hookSpecificOutput"]["permissionDecisionReason"]
+        m = re.search(r"-- (?:\. )?((?:'[^']*' ?)+)", reason)
+        t.check(f"{cmd}: deny message suggests exclusions", bool(m))
+        if not m:
+            continue
+        specs = shlex.split(m.group(1))
+        out = subprocess.run(["git", "-C", d, *shlex.split(sub), "--", *(["."] if sub == "diff" else []), *specs],
+                             capture_output=True, text=True).stdout
+        t.check(f"{cmd}: suggested exclusions really hide a top-level secret from git", t.SENTINEL not in out)
+        t.check(f"{cmd}: hook allows the suggested command",
+                t.hook("Bash", {"command": f"git {sub} -- " + ("." if sub == "diff" else "") + " " + m.group(1)}, d) == "allow")
+
+
 def main():
     d = tempfile.mkdtemp(prefix="sg-git-policy-")
     try:
@@ -268,6 +294,7 @@ def main():
         test_unknown_repo(d)
         test_unresolvable(d)
         test_unparseable(d)
+        test_suggested_exclusions(d)
     finally:
         shutil.rmtree(d)
     print(f"\n{'ALL PASSED' if not t.fails else f'{t.fails} FAILED'}")
