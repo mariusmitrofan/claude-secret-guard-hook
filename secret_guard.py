@@ -419,13 +419,20 @@ def segments(tokens):
     if seg:
         segs.append(seg)
     # a body stays with anything that can run it (shell, interpreter, docker exec, ... or `cat <<EOF | sh`)
-    if any(isinstance(t, HereDoc) for t in tokens) and not any(_runs_code(program_of(s)[0]) for s in segs):
+    if any(isinstance(t, HereDoc) for t in tokens) and not any(_runs_code(w) for s in segs for w in s):
         segs = [[t for t in s if not (isinstance(t, HereDoc) and program_of(s)[0] in DATA_READERS)] for s in segs]
     return iter(segs)
 
 
-def _runs_code(prog):
-    return bool(INTERPRETER.match(prog)) or prog in EXECERS or prog in ("eval", "source", ".", "xargs")
+# wrappers that start another program (`env bash`, `timeout 5 sh`, `busybox sh`, `su -c sh`, ...)
+_CODE_WRAPPERS = {"env", "timeout", "watch", "doas", "setsid", "stdbuf", "nsenter", "su", "runuser", "script",
+                  "unbuffer", "parallel", "flock", "busybox", "eval", "source", ".", "xargs"}
+
+
+def _runs_code(word):
+    """True if this word of a command can run the heredoc body: a shell/interpreter, docker exec, or a wrapper of one."""
+    prog = os.path.basename(word)
+    return bool(INTERPRETER.match(prog)) or prog in EXECERS or prog in _CODE_WRAPPERS
 
 
 def program_of(seg):
@@ -612,7 +619,9 @@ def cli_violation(cmd, segs):
     for rx, reason in CLI_RULES:
         if rx.search(cmd):
             return reason
-    fed = any(program_of(s)[0] in SHELLS and all(a.startswith("-") for a in s[program_of(s)[1] + 1:]) for s in segs)
+    # a shell reads stdin as its script, also behind a wrapper (`timeout 5 sh`, `su -c sh`, `stdbuf -o0 sh`)
+    fed = any(os.path.basename(w) in SHELLS and all(a.startswith("-") for a in s[k + 1:])
+              for s in segs for k, w in enumerate(s))
     return next(filter(None, (cli_prints(s, nest=fed) for s in segs)), None)
 
 

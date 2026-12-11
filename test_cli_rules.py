@@ -11,6 +11,11 @@ import test_secret_guard as t  # noqa: E402
 DENY = [
     # ash is a shell too: the git section must not shadow the module-level SHELLS (r0:F8)
     "ash -c printenv", "ash -c env", "echo 'vault read x' | ash",
+    # a shell behind a wrapper still runs the heredoc body (r0:F9)
+    "cat <<EOF | env bash\ncat .env\nEOF", "cat <<EOF | timeout 5 bash\ncat .env\nEOF",
+    "cat <<EOF | busybox sh\ncat .env\nEOF", "cat <<EOF | timeout 5 sh\nvault read x\nEOF",
+    "cat <<EOF | stdbuf -o0 sh\nvault read x\nEOF", "cat <<EOF | su -c sh\nvault read x\nEOF",
+    "cat <<EOF | parallel\ncat .env\nEOF",
     # kubernetes
     "kubectl get secret x -o yaml", "kubectl get secret x -o json", "kubectl get secret x -ojson",
     "kubectl get secret x -o jsonpath={.data}", "kubectl get secret x --output=jsonpath={.data.pw}",
