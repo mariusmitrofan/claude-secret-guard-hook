@@ -239,6 +239,24 @@ def test_unresolvable(base):
         t.check(f"unresolvable rev with stash: allowed: {cmd}", h(cmd) == "allow")
 
 
+def test_unparseable(base):
+    """r0:F6: shlex cannot parse a command with an apostrophe in a trailing comment; the git rules still apply."""
+    d = new_repo(base, "unparse")
+    write(f"{d}/.env", "APP_ENV=dev\n")
+    git(d, "add", "-A"); git(d, "commit", "-qm", "init")
+    h = lambda cmd: t.hook("Bash", {"command": cmd}, d)
+    t.check("clean repo: git diff # don't allowed", h("git diff # don't") == "allow")
+    t.check("clean repo: git status # don't allowed", h("git status # don't") == "allow")
+    write(f"{d}/.env", f"APP_ENV=dev\nDB_PASSWORD={t.SENTINEL}\n")
+    for cmd in ("git diff # don't", "git diff HEAD # it's", "git diff && git status # isn't"):
+        t.check(f"dirty .env + unparseable: denied: {cmd}", h(cmd) == "deny")
+    t.check("dirty .env + unparseable, excluded: allowed", h("git diff -- . ':!.env' # don't") == "allow")
+    git(d, "stash")
+    for cmd in ("git stash show -p # don't", "git show stash@{0} # it's", "git log -p --all # isn't"):
+        t.check(f"stash with .env + unparseable: denied: {cmd}", h(cmd) == "deny")
+    t.check("stash with .env + unparseable: --stat allowed", h("git log --stat --all # isn't") == "allow")
+
+
 def main():
     d = tempfile.mkdtemp(prefix="sg-git-policy-")
     try:
@@ -249,6 +267,7 @@ def main():
         test_namespace(d)
         test_unknown_repo(d)
         test_unresolvable(d)
+        test_unparseable(d)
     finally:
         shutil.rmtree(d)
     print(f"\n{'ALL PASSED' if not t.fails else f'{t.fails} FAILED'}")

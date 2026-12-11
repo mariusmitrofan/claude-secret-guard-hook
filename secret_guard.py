@@ -920,7 +920,7 @@ def bash_violation(raw, cwd, depth=0):
             return f"command touches a protected secrets file. {HELP}"
         if KNOWN_TOKENS.search(raw):
             return f"the command contains what looks like a real token / private key. {CLI_HELP}"
-        return None
+        return git_violation(raw, cwd)
 
     segs = list(segments(tokens))
     r = cli_secret(segs, raw)
@@ -1379,10 +1379,11 @@ def _git_walk(segs, bases, depth):
 
 def git_violation(raw, cwd, depth=0):
     """Reason string if a git command in `raw` would print a stash or a dirty working-tree change of a protected file."""
+    hoisted = _hoist_substitutions(raw)
     try:
-        segs = list(segments(tokenize(_hoist_substitutions(raw))))
+        segs = list(segments(tokenize(hoisted)))
     except ValueError:
-        return None
+        segs = _lenient_segments(hoisted)  # unbalanced quote (an apostrophe in a comment): judge the words anyway
     return _git_walk(segs, [cwd], depth)
 
 
