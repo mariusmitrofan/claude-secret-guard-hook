@@ -234,13 +234,9 @@ def cli_secret(segs, raw):
 
 # ------------------------------------------------------------------ Bash
 
-# kubectl output formats that show secret data (names / wide / describe do not)
-_K8S_OUT = r"(?=[^;&|]*(?:\s-o\s*=?\s*|--output[=\s]\s*)(?:ya?ml|json|jsonpath|go-template|template|custom-columns))"
-# CLIs that print secrets directly. Piping one straight into `envctl set ... --stdin` prints nothing, so it stays allowed.
-_NOT_ENVCTL = r"(?![^;&|]*\|\s*(?:\S*/)?envctl\s+set\b[^;&|]*--stdin)"
+# CLIs that print secrets directly (regex over the command text). kubectl / vault / ps / jq are token rules (cli_prints):
+# a regex can't tell the command from a word inside a commit message, a namespace or a `--arg env`.
 CLI_PRINTS = [
-    (r"\bkubectl\b(?=[^;&|]*\bget\b)(?=[^;&|]*\bsecrets?\b)" + _K8S_OUT, "kubectl prints secret values (base64) in this output format"),
-    (r"\bkubectl\b[^;&|]*\bconfig\s+view\b[^;&|]*--(?:raw|flatten)\b", "kubectl config view --raw/--flatten prints client keys and tokens"),
     (r"\b(?:terraform|tofu|terragrunt)\b[^;&|]*\b(?:state\s+pull|show\b[^;&|]*\s-json|output\b[^;&|]*\s-(?:json|raw))\b",
      "this prints terraform state / sensitive outputs in clear"),
     (r"\bgh\s+auth\s+(?:token\b|status\b[^;&|]*(?:--show-token|\s-t\b))", "this prints the GitHub token"),
@@ -251,16 +247,13 @@ CLI_PRINTS = [
     (r"\bgcloud\b[^;&|]*\b(?:auth\s+(?:application-default\s+)?print-\w+-token|secrets\s+versions\s+access)\b",
      "this prints a Google Cloud token / secret"),
     (r"\baz\b[^;&|]*\b(?:account\s+get-access-token|keyvault\s+secret\s+(?:show|download))\b", "this prints an Azure token / secret"),
-    (r"\bvault\s+(?:-\S+\s+)*(?:kv\s+get|read|print\s+token)\b", "this prints Vault secrets / tokens"),
     (r"\bsops\b[^;&|]*(?:\s-d\b|--decrypt\b|\sdecrypt\b|\sexec-(?:env|file)\b)", "sops decrypt prints the secrets"),
     (r"(?<![\w./-])op\s+read\b", "op read prints the secret"),
     (r"\bartisan\s+config:show\b|\bdiffsettings\b|\bcredentials:show\b", "this prints framework configuration / credentials"),
-    (r"(?<![\w./-])ps[ \t]+(?:[a-zA-Z]+[ \t]+)*?[a-zA-Z]*e[a-zA-Z]*(?=\s|$|[;&|)])", "`ps e` shows every process's environment"),
     (r"\bsystemctl\b[^;&|]*\bshow-environment\b", "this prints the service manager's environment"),
-    (r"\bjq\b[^;&|]*(?:\$ENV\b|[\s(\[]env(?=\s|$|\)|\]|\.[A-Z_]))", "jq can print the environment"),
     (r"\bgit\b[^;&|]*\bcredential\s+fill\b", "git credential fill prints stored credentials"),
 ]
-CLI_PRINTS = [(_NOT_ENVCTL + p, r) for p, r in CLI_PRINTS]
+CLI_RULES = [(re.compile(p), r) for p, r in CLI_PRINTS]
 BASH_RULES = [
     (r"/proc/[^\s/]+/environ", "process environment is protected"),
     (r"(?i)(?:\becho|\bprintf)\b[^|;&]*\$\{?(?!(?:OLD)?PWD\b)" + SECRETISH, "printing secret-looking variables is not allowed"),
@@ -276,7 +269,6 @@ BASH_RULES = [
     (r"\b(?:debug:config|config:debug)\b", "debug:config prints resolved configuration incl. credentials"),
     (r"\bdebug:dotenv\b", "debug:dotenv prints .env values"),
     (r"\bsecrets:(?:reveal|decrypt-to-local)\b|\bsecrets:list\b[^;&|]*--reveal", "revealing vault secrets is not allowed"),
-    *CLI_PRINTS,
     # guard tampering
     (re.escape(DAH), "disabling hooks is not allowed"),
 ]
@@ -318,24 +310,92 @@ def normalize(cmd):
     return re.sub(r"""['"\\]""", "", cmd)
 
 
+class HereDoc(str):
+    """A heredoc body, handed to the command that reads it as one extra word."""
+
+
+_HEREDOC = re.compile(r"""<<(-?)[ \t]*(?:'([^'\n]+)'|"([^"\n]+)"|\\?(\w+))""")
+_HD_WORD = re.compile(r"__SG_HEREDOC_(\d+)__")
+DATA_READERS = {"cat", "tee", "git", "patch"}  # a heredoc is text to these, not commands
+
+
+def _heredoc_body(raw, start, delim, dash):
+    """(body, offset after the terminator line) for the heredoc whose body starts at `start`; None if unterminated."""
+    pos = start
+    while True:
+        nl = raw.find("\n", pos)
+        line = raw[pos:] if nl < 0 else raw[pos:nl]
+        if (line.lstrip("\t") if dash else line) == delim:
+            return raw[start:pos], len(raw) if nl < 0 else nl + 1
+        if nl < 0:
+            return None
+        pos = nl + 1
+
+
+def _heredocs(raw):
+    """Cut heredoc bodies (outside quotes) out of the command: their lines are text, not commands. The body comes
+    back as a placeholder word right after the delimiter. Returns (command, [bodies])."""
+    bodies, i, quote = [], 0, ""
+    while i < len(raw):
+        c = raw[i]
+        if quote:
+            quote = "" if c == quote else quote
+            i += 2 if c == "\\" and quote == '"' else 1
+        elif c in "'\"" or c == "\\":
+            quote = c if c != "\\" else ""
+            i += 2 if c == "\\" else 1
+        elif raw.startswith("<<", i) and not raw.startswith("<<<", i):
+            m = _HEREDOC.match(raw, i)
+            eol = raw.find("\n", m.end()) if m else -1
+            found = eol >= 0 and _heredoc_body(raw, eol + 1, m.group(2) or m.group(3) or m.group(4), bool(m.group(1)))
+            if not found:
+                i += 2
+                continue
+            word = f" __SG_HEREDOC_{len(bodies)}__"
+            bodies.append(found[0])
+            raw = raw[:m.end()] + word + raw[m.end():eol + 1] + raw[found[1]:]
+            i = m.end() + len(word)
+        else:
+            i += 1
+    return raw, bodies
+
+
 def tokenize(cmd):
-    lex = shlex.shlex(cmd, posix=True, punctuation_chars=";&|()<>")
+    """shlex words and operators; an unquoted newline is a "\n" operator (bash ends the command there)."""
+    cmd, bodies = _heredocs(re.sub(r"(?<!\\)((?:\\\\)*)\\\n", r"\1", cmd))  # `\<newline>` joins lines
+    lex = shlex.shlex(cmd, posix=True, punctuation_chars=";&|()<>\n")
+    lex.whitespace = " \t\r"
     lex.whitespace_split = True
     lex.commenters = ""
-    return list(lex)
+    tokens = []
+    for t in lex:
+        if "\n" in t and set(t) <= set(";&|()<>\n"):
+            tokens += re.findall(r"\n|[^\n]+", t)  # `&&\n` arrives as one punctuation token
+            continue
+        m = _HD_WORD.fullmatch(t)
+        tokens.append(HereDoc(bodies[int(m.group(1))]) if m else t)
+    return tokens
 
 
 def segments(tokens):
-    seg = []
+    segs, seg = [], []
     for t in tokens:
         if t in OPS or (t and set(t) <= set(";&|()")):
             if seg:
-                yield seg
+                segs.append(seg)
             seg = []
         else:
             seg.append(t)
     if seg:
-        yield seg
+        segs.append(seg)
+    # a body stays with anything that can run it (shell, interpreter, docker exec, ... or `cat <<EOF | sh`)
+    if any(isinstance(t, HereDoc) for t in tokens) and not any(_runs_code(program_of(s)[0]) for s in segs):
+        segs = [[t for t in s if not (isinstance(t, HereDoc) and program_of(s)[0] in DATA_READERS)] for s in segs]
+    return iter(segs)
+
+
+def _runs_code(prog):
+    return bool(INTERPRETER.match(prog)) or prog in EXECERS or prog in ("eval", "source", ".", "xargs")
 
 
 def program_of(seg):
@@ -387,6 +447,145 @@ def env_dump(seg, depth=0):
     return False
 
 
+# --- kubectl / vault / ps / jq: judged from the words of a command, not from regexes over its text.
+CLI_WRAPPERS = SHELLS | PREFIXES | EXECERS | {"xargs", "env", "eval", "timeout", "watch", "doas", "setsid", "stdbuf",
+                                              "nsenter", "su", "runuser", "script", "unbuffer", "parallel", "flock"}
+K8S_VALUE_FLAGS = {"-n", "--namespace", "-l", "--selector", "-o", "--output", "-f", "--filename", "-k", "--kustomize",
+                   "-c", "--container", "-s", "--server", "--context", "--cluster", "--user", "--kubeconfig", "--as",
+                   "--as-group", "--field-selector", "--sort-by", "--chunk-size", "--request-timeout", "--token",
+                   "--cache-dir", "--certificate-authority", "--client-certificate", "--client-key"}
+K8S_SECRET_OUT = re.compile(r"(?:ya?ml|json|go-template|template|custom-columns)")  # -o name / wide / describe are fine
+PS_VALUE_FLAGS = "CpoOuUgGtsq"
+PS_LONG_VALUE_FLAGS = {"--sort", "--pid", "--ppid", "--user", "--group", "--tty", "--sid", "--format", "--cols",
+                       "--columns", "--width", "--lines", "--rows"}
+JQ_VALUE_ARGS = {"--arg": 2, "--argjson": 2, "--slurpfile": 2, "--rawfile": 2, "-L": 1, "--indent": 1, "--seq": 0}
+JQ_ENV = re.compile(r"\$ENV\b|(?<![\w.$@{])env\b(?!\s*:)")  # `.env`, `$env`, `{env: 1}` and "env" are not the builtin
+
+
+def _kubectl_prints(args):
+    pos, out, files, i = [], "", "", 0
+    while i < len(args):
+        a, i = args[i], i + 1
+        flag, eq, val = a.partition("=")
+        if not a.startswith("-") or a == "-":
+            pos.append(a)
+            continue
+        if flag in K8S_VALUE_FLAGS and not eq and i < len(args):
+            val, i = args[i], i + 1  # `-o yaml`
+        elif not eq and re.match(r"-[onfk]\S", a):
+            flag, val = a[:2], a[2:]  # `-oyaml`
+        if flag in ("-o", "--output"):
+            out = val
+        elif flag in ("-f", "--filename", "-k", "--kustomize"):
+            files += val
+    if pos[:1] == ["get"] and K8S_SECRET_OUT.match(out):
+        types = [r.split("/")[0] for r in pos[1].split(",")] if len(pos) > 1 else []
+        if any(re.fullmatch(r"secrets?(?:\..*)?", t) for t in types) or "secret" in files:
+            return "kubectl prints secret values (base64) in this output format"
+    if pos[:2] == ["config", "view"] and any(re.match(r"--(?:raw|flatten)\b", a) for a in args):
+        return "kubectl config view --raw/--flatten prints client keys and tokens"
+    return None
+
+
+def _vault_prints(args):
+    pos = [a for a in args if not a.startswith("-")]
+    start = 1 if pos and re.search(r"[/:.]", pos[0]) else 0  # `vault -address http://v:8200 read ...`
+    cmd = pos[start:start + 2]
+    if cmd[:1] == ["read"] or cmd in (["kv", "get"], ["print", "token"]):
+        return "this prints Vault secrets / tokens"
+    return None
+
+
+def _ps_prints(args):
+    skip = False
+    for a in args:
+        if skip:
+            skip = False
+        elif a.startswith("-"):
+            skip = a in PS_LONG_VALUE_FLAGS or (not a.startswith("--") and a[-1] in PS_VALUE_FLAGS)
+        elif re.fullmatch(r"[a-zA-Z]*e[a-zA-Z]*", a):  # BSD-style option letters: `ps e`, `ps aux e`, `ps ewwp 1`
+            return "`ps e` shows every process's environment"
+    return None
+
+
+def _jq_prints(args):
+    i = 0
+    while i < len(args):
+        a, i = args[i], i + 1
+        if a in ("-f", "--from-file"):
+            return None  # the program is in a file
+        if a in JQ_VALUE_ARGS:
+            i += JQ_VALUE_ARGS[a]
+        elif not a.startswith("-") or a == "-":
+            return "jq can print the environment" if JQ_ENV.search(re.sub(r'"(?:[^"\\]|\\.)*"', '""', a)) else None
+    return None
+
+
+TOKEN_CLIS = {"kubectl": _kubectl_prints, "vault": _vault_prints, "ps": _ps_prints, "jq": _jq_prints}
+
+
+def _substitutions(text):
+    """Commands inside $(...) and `...` in a word."""
+    out, i = [], text.find("$(")
+    while i >= 0:
+        depth, j = 1, i + 2
+        while j < len(text) and depth:
+            depth += (text[j] == "(") - (text[j] == ")")
+            j += 1
+        out.append(text[i + 2:j - 1 if depth == 0 else j])
+        i = text.find("$(", j)
+    return out + re.findall(r"`([^`]*)`", text)
+
+
+def _lenient_segments(cmd):
+    """Commands of text shlex can't parse (an apostrophe in a comment): split on operators and spaces, quotes dropped."""
+    return [w for w in (p.split() for p in re.split(r"[;&|()\n]+", normalize(cmd))) if w]
+
+
+def _nested_cli(text, depth, nest=False):
+    try:
+        segs = list(segments(tokenize(text)))
+    except ValueError:
+        segs = _lenient_segments(text)
+    return next(filter(None, (cli_prints(s, depth + 1, nest) for s in segs)), None)
+
+
+def cli_prints(seg, depth=0, nest=False):
+    """Reason if this segment runs kubectl / vault / ps / jq in a form that prints secrets. The tool counts when it is
+    the program or follows a wrapper (sudo, docker exec, ssh, xargs, sh -c ...); words inside other strings are only
+    looked at in $(...) / `...`, so `git commit -m 'fix ps e'` is not `ps e`. nest: a shell reads stdin, so any string
+    may be a script (`echo 'vault read x' | sh`); inline interpreter code (python -c "os.system('vault read x')") too."""
+    if depth > 3:
+        return None
+    idx = program_of(seg)[1]
+    wrap, code = nest, nest
+    r = next(filter(None, (_nested_cli(x, depth) for x in _substitutions(" ".join(seg)))), None)
+    if r:
+        return r
+    for k, t in enumerate(seg):
+        name = os.path.basename(t)
+        if name in TOKEN_CLIS and (k == idx or wrap):
+            r = TOKEN_CLIS[name](seg[k + 1:])
+            if r:
+                return r
+        if wrap and re.search(r"\s", t):  # a command line in a string: sh -c '...', ssh host '...'
+            r = _nested_cli(t, depth, code)
+            if r:
+                return r
+        code = code or bool(INTERPRETER.match(name)) and name not in SHELLS
+        wrap = wrap or name in CLI_WRAPPERS or code
+    return None
+
+
+def cli_violation(cmd, segs):
+    """Reason if the command runs a CLI that prints secrets (regex rules over the text + token rules per segment)."""
+    for rx, reason in CLI_RULES:
+        if rx.search(cmd):
+            return reason
+    fed = any(program_of(s)[0] in SHELLS and all(a.startswith("-") for a in s[program_of(s)[1] + 1:]) for s in segs)
+    return next(filter(None, (cli_prints(s, nest=fed) for s in segs)), None)
+
+
 def glob_hits_protected(token, cwd, local):
     if not re.search(r"[*?\[]", token):
         return False
@@ -421,7 +620,7 @@ def is_stdin_pipe_to_envctl(segs, raw):
         return False
     prod, last = segs
     prog, idx = program_of(last)
-    return (prog == "envctl" and idx == 0 and "--stdin" in last
+    return (prog == "envctl" and idx == 0 and last[1:2] == ["set"] and "--stdin" in last
             and not mentioned_protected(" ".join(prod)) and raw.count("|") == 1
             and not re.search(r"[;&<>]", raw))
 
@@ -599,6 +798,9 @@ def bash_violation(raw, cwd, depth=0):
 
     if tokens is None:
         # Unparseable: be conservative
+        r = cli_violation(cmd, _lenient_segments(cmd))
+        if r:
+            return f"{r}. {HELP}"
         if any(is_strict(n) for n in mentioned_protected(cmd, cwd)):
             return f"command touches a protected secrets file. {HELP}"
         if KNOWN_TOKENS.search(raw):
@@ -609,7 +811,12 @@ def bash_violation(raw, cwd, depth=0):
     r = cli_secret(segs, raw)
     if r:
         return f"{r}. {CLI_HELP}"
-    if is_envctl_call(tokens, raw) or is_stdin_pipe_to_envctl(segs, raw):
+    # `<producer> | envctl set F K --stdin` prints nothing, whatever the producer is - and nothing else may ride along
+    safe_pipe = is_stdin_pipe_to_envctl(segs, raw)
+    r = None if safe_pipe else cli_violation(cmd, segs)
+    if r:
+        return f"{r}. {HELP}"
+    if is_envctl_call(tokens, raw) or safe_pipe:
         return None
     # guard tampering via shell
     if GUARD_PATHS.search(cmd) and WRITE_HINTS.search(cmd):

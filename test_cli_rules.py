@@ -49,6 +49,30 @@ DENY = [
     # inside a pipeline / after another command
     "cd infra && terraform output -json | jq .", "echo hi; gh auth token",
     "op read op://vault/db/password | cat", "op read op://vault/db/password | envctl set .env DB_PASSWORD",
+    # the envctl pipe exemption covers exactly `<producer> | envctl set F K --stdin`, nothing around it
+    "gh auth token\necho hi | envctl set .env T --stdin", "gh auth token\ngh auth token | envctl set .env T --stdin\ngh auth token",
+    "gh auth token | envctl set .env T --stdin\ngh auth token", "gh auth token | tee t.txt | envctl set .env T --stdin",
+    "gh auth token > t.txt | envctl set .env T --stdin", "gh auth token | envctl get .env T --stdin",
+    "echo hi; gh auth token | envctl set .env T --stdin; gh auth token",
+    # a newline separates commands (shlex drops it); a line continuation does not
+    "echo a\ncat .env", "echo a\nprintenv", "true\nenv", "echo a\nps e", "echo a\nvault read secret/x",
+    "cd infra\nterraform output -json", "gh auth \\\ntoken", "echo a\n\n  gh auth token",
+    "cat <<'EOF' > notes.md\nhello\nEOF\ncat .env", "echo x &&\ngh auth token",
+    # ps / kubectl / vault / jq are recognised as commands, wherever the command appears
+    "ps -p 1 e", "ps -C redis e", "ps -o pid,comm e", "kubectl exec p -- ps e", "docker exec c ps eww",
+    "sudo -u bob vault read secret/x", "docker exec c vault read secret/x", "ssh h 'vault read secret/x'",
+    "bash -c 'kubectl get secret x -o yaml'", "echo \"$(vault read secret/x)\"", "echo `vault read secret/x`",
+    "echo 'vault read secret/x' | bash", "xargs -n1 vault read < paths.txt", "/usr/local/bin/vault read secret/x",
+    "vault -address=http://v:8200 kv get secret/x", "vault -address http://v:8200 read secret/x",
+    "kubectl get pods,secrets -o yaml", "kubectl get -o yaml secrets", "kubectl -n secrets get secret x -o yaml",
+    "kubectl get secret.v1 x -o json", "kubectl get -f secret.yaml -o yaml", "kubectl --context c get secrets -ojson",
+    "jq -n --arg a b env", "jq -n '{a: env}'", "jq -n 'env|keys'", "jq -n '[1, env]'", "jq -r '.a | env.HOME' f.json",
+    "docker exec c jq -n env", "python3 -c \"import os; os.system('vault read secret/x')\"",
+    "perl -e 'system(\"kubectl get secret x -o yaml\")'", "env vault read secret/x", "eval \"ps e\"",
+    "vault read secret/x # don't", "kubectl get secret x -o yaml # don't",
+    # a heredoc body is code for a shell / interpreter, data for cat
+    "bash <<EOF\nvault read secret/x\nEOF", "cat <<EOF | bash\nvault read secret/x\nEOF",
+    "docker exec -i c sh <<EOF\nps e\nEOF",
 ]
 ALLOW = [
     "op read op://vault/db/password | envctl set .env DB_PASSWORD --stdin",
@@ -68,6 +92,28 @@ ALLOW = [
     "ps aux\nls", "systemctl status nginx", "systemctl show nginx",
     "jq .environment file.json", "jq .envs file.json", "jq -n '1+1'", "jq . env.json", "jq '.a|.b' f.json",
     "awk '{print $1}' f.txt", "git credential-cache exit", "git log --oneline", "git log --oneline -5", "make test",
+    # newlines
+    "printf 'x\\n'", "echo a\nls", "echo a\n\nls\n", "ls \\\n-la", "gh auth status\ngh pr list",
+    "cat <<'EOF' > notes.md\nhello\nEOF\nls", "echo \"a\nb\"",
+    # quoted text and names that merely contain the words are not the commands
+    "echo kubectl get secret x -o yaml", "git commit -m 'docs: kubectl get secret x -o yaml'",
+    "echo 'vault read secret/x'", "grep 'vault kv get' notes.md", "ls my-vault read", "git commit -m 'fix ps e'",
+    "grep ps etc", "echo ps e", "gh pr create --body 'run vault read secret/x'",
+    "kubectl get pods -n secrets -o yaml", "kubectl get deploy secret-reader -o yaml", "kubectl get pods -l app=secret -o json",
+    "kubectl -n secrets get pods -o yaml", "kubectl get pods,svc -o yaml", "kubectl get secret x -o wide",
+    "kubectl config view -o yaml", "kubectl config view --minify",
+    "ps -C redis", "ps -u deploy", "ps -o pid,comm -p 1", "ps -fu deploy", "ps -eo pid,cmd", "ps aux --sort=-pcpu",
+    "ps -p 1 -o comm", "kubectl exec p -- ps aux",
+    "vault kv metadata get secret/x", "vault status -address=http://v:8200", "vault kv list secret/", "vault list read",
+    "jq --arg env prod .a f.json", "jq '.[] | select(.name == \"env\")' f.json", "jq '{env: .x}' f.json",
+    "jq -n --arg k env '$k'", "jq '.a | env_name' f.json",
+    "cat <<EOF > notes.md\nvault read secret/x\nps e\nenv\nprintenv\nEOF",
+    "cat <<'EOF' > notes.md\nkubectl get secret x -o yaml\nEOF", "git commit -F - <<EOF\nuse env\nEOF",
+    "git commit -m \"$(cat <<'EOF'\nfix: don't print env\nEOF\n)\"",
+    # the safe pipe still works
+    "terraform output -raw db_password | envctl set .env DB_PASSWORD --stdin",
+    "gh auth token | envctl set .env GH_TOKEN --stdin", "gh auth token | envctl set .env GH_TOKEN --stdin\n",
+    "gh auth token |\n envctl set .env GH_TOKEN --stdin",
 ]
 
 
