@@ -29,7 +29,7 @@ sys.path.insert(0, HERE)
 from common import (CANONICAL_NAMES, KNOWN_TOKENS, committed_has_secret,  # noqa: E402
                     dirty_tracked_protected, find_protected, is_config_file, is_protected, is_secret, is_secret_path,
                     is_strict, load_config, mention_forms, mentioned_protected, resolves_to_secret, stash_protected,
-                    tracked_clean, trusted_code)
+                    tracked_clean, trusted_code, ignored_bin_script)
 
 HELP = ("Use `envctl` instead: envctl ls | keys FILE | has FILE KEY | "
         "set FILE KEY VALUE|--generate|--stdin|--from-env VAR | copy SRC KEY DST | unset FILE KEY. "
@@ -528,6 +528,18 @@ def script_of(seg, idx):
     return None
 
 
+NAMED_ENV_READ = re.compile(
+    r"""(?:\bgetenv\s*\(|\$_(?:ENV|SERVER)\[|\bos\.environ(?:\.get\s*\(|\s*\[)|\bos\.getenv\s*\("""
+    r"""|\bprocess\.env\s*\[|\bENV\[)\s*(['"])(\w+)\1\s*[\])]?|\bprocess\.env\.(\w+)""")
+
+
+def bin_env_read(src):
+    """The source reads the environment beyond plain named reads of non-secret variables."""
+    def keep(m):
+        return " " if not SECRET_VAR.match(m.group(2) or m.group(3)) else m.group(0)
+    return bool(ENV_READ_RE.search(NAMED_ENV_READ.sub(keep, src)))
+
+
 def script_violation(path, cwd, depth):
     """Reason if an (untracked or locally modified) script would read secrets, else None."""
     try:
@@ -541,7 +553,11 @@ def script_violation(path, cwd, depth):
     if src.startswith("#!") and re.match(r"#!\S*(?:/env\s+)?(?:\S*/)?(?:ba|z|da)?sh\b", src) or name.endswith(".sh"):
         r = bash_violation(src, os.path.dirname(path), depth + 1)
         return f"script {name}: {r}" if r else None
-    if ENV_READ_RE.search(src):
+    if ignored_bin_script(path):
+        # gitignored bin/ script: only plain reads of non-secret-looking variables (APP_ENV, argv) pass
+        if bin_env_read(src):
+            return f"script {name} reads environment variables (which hold secrets from .env / env_file)"
+    elif ENV_READ_RE.search(src):
         return f"script {name} reads environment variables (which hold secrets from .env / env_file)"
     names = mentioned_protected(src, cwd)
     for n in names:

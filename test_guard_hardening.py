@@ -45,6 +45,17 @@ def bin_tests(d):
     write(os.path.join(repo, "vendor", "bin", "debug.py"), "import os; print(os.environ)\n")
     t.check("gitignored vendor/bin/debug.py is trusted dependency code",
             t.hook("Bash", {"command": "python3 vendor/bin/debug.py"}, repo) == "allow")
+    t.check("gitignored bin/debug.py printing os.environ is denied (#11)",
+            t.hook("Bash", {"command": "python3 bin/debug.py"}, repo) == "deny")
+    write(os.path.join(repo, "bin", "leak.php"), "<?php echo getenv('DB_PASSWORD');\n")
+    t.check("gitignored bin/leak.php reading a secret-named variable is denied (#11)",
+            t.hook("Bash", {"command": "php bin/leak.php"}, repo) == "deny")
+    write(os.path.join(repo, "bin", "dump.php"), "<?php var_dump(getenv());\n")
+    t.check("gitignored bin/dump.php dumping the whole environment is denied (#11)",
+            t.hook("Bash", {"command": "php bin/dump.php"}, repo) == "deny")
+    write(os.path.join(repo, "bin", "console"), "<?php $env = getenv('APP_ENV');\n")
+    t.check("gitignored bin/console reading only APP_ENV stays allowed",
+            t.hook("Bash", {"command": "php bin/console cache:clear"}, repo) == "allow")
     # committed, unchanged bin/console stays trusted
     repo2 = os.path.join(d, "repo2")
     os.makedirs(repo2)
