@@ -11,6 +11,7 @@ agent inspect and change those files **without ever seeing the values**.
 | `Read` / `Edit` / `Grep` / `cat` / `grep` / `source` on a protected file | denied |
 | Dumping the environment (`env`, `printenv`, `docker inspect`, `compose config`, `debug:dotenv`, ...) | denied |
 | Inline code that reads env vars or protected files (`python -c`, `php -r`, `node -e`, `ruby -e`, heredocs) | denied |
+| Commands that print secrets (`kubectl get secret -o yaml`, `terraform state pull` / `output -json`, `gh auth token`, `aws` / `gcloud` / `az` token and secret getters, `vault`, `sops -d`, `ps e`, ...) | denied |
 | Running a script the agent wrote (`python x.py`, `php x.php`, `node x.js`, `bash x.sh`, `./x.sh`) | the script is scanned first; denied if it reads env vars or protected files |
 | Literal credentials on the command line (`mysql -pX`, `curl -H "Authorization: Bearer X"`, `https://u:X@host`, `PGPASSWORD=X`, `--token=X`, known token formats, `envctl set F DB_PASSWORD X`) | denied, so use `--generate` / `--stdin` / `--from-env` or a credentials file |
 | Using a key without printing it (`ssh -i KEY`, `curl --cert C --key K`, `ssh-add KEY`, `openssl x509 -in CERT`) | allowed |

@@ -232,6 +232,33 @@ def cli_secret(segs, raw):
 
 # ------------------------------------------------------------------ Bash
 
+# kubectl output formats that show secret data (names / wide / describe do not)
+_K8S_OUT = r"(?=[^;&|]*(?:\s-o\s*=?\s*|--output[=\s]\s*)(?:ya?ml|json|jsonpath|go-template|template|custom-columns))"
+# CLIs that print secrets directly. Piping one straight into `envctl set ... --stdin` prints nothing, so it stays allowed.
+_NOT_ENVCTL = r"(?![^;&|]*\|\s*(?:\S*/)?envctl\s+set\b[^;&|]*--stdin)"
+CLI_PRINTS = [
+    (r"\bkubectl\b(?=[^;&|]*\bget\b)(?=[^;&|]*\bsecrets?\b)" + _K8S_OUT, "kubectl prints secret values (base64) in this output format"),
+    (r"\bkubectl\b[^;&|]*\bconfig\s+view\b[^;&|]*--(?:raw|flatten)\b", "kubectl config view --raw/--flatten prints client keys and tokens"),
+    (r"\b(?:terraform|tofu|terragrunt)\b[^;&|]*\b(?:state\s+pull|show\b[^;&|]*\s-json|output\b[^;&|]*\s-(?:json|raw))\b",
+     "this prints terraform state / sensitive outputs in clear"),
+    (r"\bgh\s+auth\s+(?:token\b|status\b[^;&|]*(?:--show-token|\s-t\b))", "this prints the GitHub token"),
+    (r"\baws\b[^;&|]*\b(?:configure\s+export-credentials|sts\s+(?:get-session-token|get-federation-token|assume-role\S*)"
+     r"|secretsmanager\s+(?:batch-)?get-secret-value|ecr(?:-public)?\s+get-login-password)\b", "this prints AWS credentials / secrets"),
+    (r"\baws\b[^;&|]*\bssm\s+get-parameters?(?:-by-path)?\b[^;&|]*--with-decryption\b", "this prints decrypted SSM parameters"),
+    (r"\baws\b[^;&|]*\bconfigure\s+get\s+(?:-\S+\s+\S+\s+)*\S*(?i:secret|token|session)", "this prints an AWS secret / token"),
+    (r"\bgcloud\b[^;&|]*\b(?:auth\s+(?:application-default\s+)?print-\w+-token|secrets\s+versions\s+access)\b",
+     "this prints a Google Cloud token / secret"),
+    (r"\baz\b[^;&|]*\b(?:account\s+get-access-token|keyvault\s+secret\s+(?:show|download))\b", "this prints an Azure token / secret"),
+    (r"\bvault\s+(?:-\S+\s+)*(?:kv\s+get|read|print\s+token)\b", "this prints Vault secrets / tokens"),
+    (r"\bsops\b[^;&|]*(?:\s-d\b|--decrypt\b|\sdecrypt\b)", "sops decrypt prints the secrets"),
+    (r"(?<![\w./-])op\s+read\b", "op read prints the secret"),
+    (r"\bartisan\s+config:show\b|\bdiffsettings\b|\bcredentials:show\b", "this prints framework configuration / credentials"),
+    (r"(?<![\w./-])ps[ \t]+(?:[a-zA-Z]+[ \t]+)*?[a-zA-Z]*e[a-zA-Z]*(?=\s|$|[;&|)])", "`ps e` shows every process's environment"),
+    (r"\bsystemctl\b[^;&|]*\bshow-environment\b", "this prints the service manager's environment"),
+    (r"\bjq\b[^;&|]*(?:\$ENV\b|[\s(\[]env(?=\s|$|\)|\]|\.[A-Z_]))", "jq can print the environment"),
+    (r"\bgit\b[^;&|]*\bcredential\s+fill\b", "git credential fill prints stored credentials"),
+]
+CLI_PRINTS = [(_NOT_ENVCTL + p, r) for p, r in CLI_PRINTS]
 BASH_RULES = [
     (r"/proc/[^\s/]+/environ", "process environment is protected"),
     (r"(?i)(?:\becho|\bprintf)\b[^|;&]*\$\{?(?!(?:OLD)?PWD\b)" + SECRETISH, "printing secret-looking variables is not allowed"),
@@ -247,12 +274,13 @@ BASH_RULES = [
     (r"\b(?:debug:config|config:debug)\b", "debug:config prints resolved configuration incl. credentials"),
     (r"\bdebug:dotenv\b", "debug:dotenv prints .env values"),
     (r"\bsecrets:(?:reveal|decrypt-to-local)\b|\bsecrets:list\b[^;&|]*--reveal", "revealing vault secrets is not allowed"),
+    *CLI_PRINTS,
     # guard tampering
     (re.escape(DAH), "disabling hooks is not allowed"),
 ]
 # Reading the environment from code (inline -c/-r/-e code and scanned script files).
 ENV_READ = (r"\bgetenv\s*\(|\$_ENV\b|\$_SERVER\b|\bos\.environ\b|\bos\.getenv\b|\bprocess\.env\b|\bSystem\.getenv\b"
-            r"|\bENV\[|(?<![\w$])ENV\.(?:to_h|to_a|each|keys|inspect|fetch)\b|%ENV\b|\$ENV\{|\bDeno\.env\b|\bBun\.env\b|\bimport\.meta\.env\b|\bdotenv_values\s*\(")
+            r"|\bENV\[|(?<![\w$])ENV\.(?:to_h|to_a|each|keys|inspect|fetch)\b|%ENV\b|\$ENV\{|\bDeno\.env\b|\bBun\.env\b|\bimport\.meta\.env\b|\bdotenv_values\s*\(|\bENVIRON\b")
 BASH_RULES.append((ENV_READ, "reading environment variables in inline code is not allowed"))
 BASH_RULES = [(re.compile(p), r) for p, r in BASH_RULES]
 ENV_READ_RE = re.compile(ENV_READ)
