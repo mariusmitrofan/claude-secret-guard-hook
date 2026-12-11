@@ -159,6 +159,24 @@ def test_git_targeting(base):
     t.check("dirty .env: git stash show --stat allowed (no stash, nothing to read)", hd("git stash show --stat") == "allow")
 
 
+def test_namespace(base):
+    """--namespace / GIT_NAMESPACE hides refs/stash behind refs/namespaces/X/, so content-printing git commands
+    cannot be judged by ref name: they are denied outright."""
+    d = new_repo(base, "ns")
+    write(f"{d}/.env", "APP_ENV=dev\n")
+    write(f"{d}/s.txt", "one\n")
+    git(d, "add", "-A"); git(d, "commit", "-qm", "init")
+    h = lambda cmd: t.hook("Bash", {"command": cmd}, d)
+    for cmd in ("git --namespace=x show HEAD", "git --namespace x log -p", "git -C . --namespace=x show HEAD",
+                "git --namespace=x diff HEAD~0", "git --namespace=x cat-file -p HEAD:s.txt",
+                "git --namespace=x blame s.txt", "git --namespace=x difftool HEAD",
+                "git --namespace=x log --oneline -n1 --no-patch -- s.txt",
+                "GIT_NAMESPACE=x git show HEAD", "export GIT_NAMESPACE=x; git log -p"):
+        t.check(f"namespace: denied: {cmd}", h(cmd) == "deny")
+    for cmd in ("git show HEAD", "git --namespace=x status"):
+        t.check(f"namespace: allowed: {cmd}", h(cmd) == "allow")
+
+
 def main():
     d = tempfile.mkdtemp(prefix="sg-git-policy-")
     try:
@@ -166,6 +184,7 @@ def main():
         test_byte_exact(d)
         test_stash(d)
         test_git_targeting(d)
+        test_namespace(d)
     finally:
         shutil.rmtree(d)
     print(f"\n{'ALL PASSED' if not t.fails else f'{t.fails} FAILED'}")

@@ -1006,7 +1006,7 @@ GIT_PATHSPEC_OPTS = {"--literal-pathspecs", "--glob-pathspecs", "--noglob-pathsp
 STASH_REV = re.compile(r"(?:refs/)?stash(?:@\{[^}\s]*\})?(?:[\^~]\d*)*")  # by name: only for an unknown repo
 SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "eval"}
 UNKNOWN = object()  # a config value that cannot be known statically (--config-env=K=VAR with VAR unset)
-GitCall = collections.namedtuple("GitCall", "repo sub args cfg cfg_unknown")
+GitCall = collections.namedtuple("GitCall", "repo sub args cfg cfg_unknown namespace")
 
 PATCH_OPT = re.compile(r"-[pu]|-c|--cc|-U\d*|--unified(?:=.*)?|--patch(?:-with-(?:stat|raw))?|-L.*"
                        r"|--word-diff(?:=.*)?|--color-words(?:=.*)?|--binary")
@@ -1109,6 +1109,7 @@ def parse_git(seg, base, exported=None):
     # config files redirected / HOME changed in this command: the repository's own config is not what git reads
     cfg_unknown = any(k in {**(exported or {}), **inline} for k in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG", "HOME", "XDG_CONFIG_HOME"))
     git_dir, work_tree, flags, i = env.get("GIT_DIR"), env.get("GIT_WORK_TREE"), [], i + 1
+    namespace = bool(env.get("GIT_NAMESPACE"))
     while i < len(seg) and seg[i].startswith("-"):
         name, eq, val = seg[i].partition("=")
         if seg[i] in ("-C", "-c") or (name in GIT_VALUE_OPTS and not eq):
@@ -1125,12 +1126,14 @@ def parse_git(seg, base, exported=None):
             git_dir = val
         elif name == "--work-tree":
             work_tree = val
+        elif name == "--namespace":
+            namespace = True
         elif name in GIT_PATHSPEC_OPTS:
             flags.append(name)
         i += 1
     opts = tuple(([f"--git-dir={git_dir}"] if git_dir else []) + ([f"--work-tree={work_tree}"] if work_tree else []) + flags)
     static = base is not None and not any(re.search(r"[$`*?\[]", o) for o in opts)
-    return GitCall((base, opts) if static else None, seg[i] if i < len(seg) else None, seg[i + 1:], cfg, cfg_unknown)
+    return GitCall((base, opts) if static else None, seg[i] if i < len(seg) else None, seg[i + 1:], cfg, cfg_unknown, namespace)
 
 
 def _git_calls(seg, bases, exported):
@@ -1224,6 +1227,10 @@ def git_call_violation(call):
     call = _alias(call)
     sub = call.sub
     opts, specs = _split_args(call.args)
+    if call.namespace and (sub in STASH_READERS or sub in ("difftool", "cat-file")):
+        # refs/stash lives under refs/namespaces/<ns>/ here, so no ref name can be judged: deny outright
+        return ("git --namespace / GIT_NAMESPACE hides stash refs from name-based checks; this output could "
+                "reveal secrets files. Drop the namespace.")
     if sub == "stash":
         words = [o for o in opts if not o.startswith("-")]
         action = words[0] if words else "push"
