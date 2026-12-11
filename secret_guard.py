@@ -926,7 +926,7 @@ def script_of(seg, idx):
 
 NAMED_ENV_READ = re.compile(
     r"""(?:\bgetenv\s*\(|\$_(?:ENV|SERVER)\[|\bos\.environ(?:\.get\s*\(|\s*\[)|\bos\.getenv\s*\("""
-    r"""|\bprocess\.env\s*\[|\bENV\[)\s*(['"])(\w+)\1\s*[\])]?|\bprocess\.env\.(\w+)\b(?!\s*\()""")  # not a method call (.valueOf())
+    r"""|\bprocess\.env\s*\[|\bENV\[)\s*(['"])(\w+)\1\s*[\])]?|\bprocess\.env\.([A-Z][A-Z0-9_]*)\b(?!\s*(?:\?\.)?[(`])""")  # UPPER_SNAKE name, not a call (.valueOf())
 
 
 def bin_env_read(src):

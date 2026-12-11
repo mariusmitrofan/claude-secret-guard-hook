@@ -90,6 +90,11 @@ def bin_tests(d):
     write(os.path.join(repo, "bin", "x.js"), "console.log(process.env.valueOf())\n")
     t.check("gitignored bin/x.js calling process.env.valueOf() is denied",
             t.hook("Bash", {"command": "node bin/x.js"}, repo) == "deny")
+    for i, body in enumerate(("JSON.stringify(process.env.valueOf?.())", "process.env.valueOf/**/()",
+                              "process.env.valueOf``", "process.env.valueOf ?. ()")):
+        write(os.path.join(repo, "bin", f"z{i}.js"), f"console.log({body})\n")
+        t.check(f"gitignored bin/z{i}.js dumping env via {body} is denied",
+                t.hook("Bash", {"command": f"node bin/z{i}.js"}, repo) == "deny")
     write(os.path.join(repo, "bin", "y.js"), "console.log(process.env.APP_ENV)\n")
     t.check("gitignored bin/y.js reading process.env.APP_ENV stays allowed",
             t.hook("Bash", {"command": "node bin/y.js"}, repo) == "allow")
