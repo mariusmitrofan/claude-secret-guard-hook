@@ -1275,7 +1275,9 @@ def git_call_violation(call):
             return (f"committed secrets file(s) with local changes: {', '.join(dirty[:5])}; this output could "
                     "reveal them. Append exclusions, e.g.: -- . ':!**/.env*' ':!**/parameters*.yml' "
                     "(or use --stat / --name-only).")
-    if touches is None:
+    if call.repo is None:
+        touches = True  # repository unknown: no object id can be judged against its stash, so fail closed
+    elif touches is None:
         touches = _touches_stash(call, opts)
     if touches:
         files = ["(unknown repository)"] if call.repo is None else stash_protected(call.repo, specs)

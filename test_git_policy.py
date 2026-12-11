@@ -192,6 +192,24 @@ def test_namespace(base):
         t.check(f"namespace: allowed: {cmd}", h(cmd) == "allow")
 
 
+def test_unknown_repo(base):
+    """r0:F4: when the repository cannot be determined, content-printing git commands fail closed."""
+    d = new_repo(base, "unknown")
+    write(f"{d}/.env", "APP_ENV=dev\n")
+    git(d, "add", "-A"); git(d, "commit", "-qm", "init")
+    write(f"{d}/.env", f"APP_ENV=dev\nDB_PASSWORD={t.SENTINEL}\n")
+    git(d, "stash")
+    sha = subprocess.run(["git", "-C", d, "rev-parse", "stash@{0}"], capture_output=True, text=True).stdout.strip()
+    h = lambda cmd: t.hook("Bash", {"command": cmd}, base)
+    for cmd in (f"R={d}; git -C $R show {sha}", f"R={d}; cd $R && git show {sha}",
+                f'R={d}; git -C "$R" archive {sha}', f"G={d}/.git; GIT_DIR=$G git show {sha}",
+                f"R={d}; git -C $R log -p -1 {sha}", 'cd "$OLDPWD" && git show HEAD',
+                f"R={d}; git -C $R stash show -p"):
+        t.check(f"unknown repo: denied: {cmd}", h(cmd) == "deny")
+    for cmd in ("R=.; git -C $R status", f"R={d}; git -C $R log --oneline -n1 --no-patch"):
+        t.check(f"unknown repo: allowed: {cmd}", h(cmd) == "allow")
+
+
 def main():
     d = tempfile.mkdtemp(prefix="sg-git-policy-")
     try:
@@ -200,6 +218,7 @@ def main():
         test_stash(d)
         test_git_targeting(d)
         test_namespace(d)
+        test_unknown_repo(d)
     finally:
         shutil.rmtree(d)
     print(f"\n{'ALL PASSED' if not t.fails else f'{t.fails} FAILED'}")
