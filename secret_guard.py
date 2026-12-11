@@ -21,13 +21,14 @@ import json
 import os
 import re
 import shlex
+import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
 from common import (CANONICAL_NAMES, KNOWN_TOKENS, committed_has_secret,  # noqa: E402
                     dirty_tracked_protected, find_protected, is_config_file, is_protected, is_secret, is_strict,
-                    load_config, mention_forms, mentioned_protected, tracked_clean, trusted_code)
+                    load_config, mention_forms, mentioned_protected, stash_protected, tracked_clean, trusted_code)
 
 HELP = ("Use `envctl` instead: envctl ls | keys FILE | has FILE KEY | "
         "set FILE KEY VALUE|--generate|--stdin|--from-env VAR | copy SRC KEY DST | unset FILE KEY. "
@@ -402,7 +403,11 @@ def word_is_secret(word, prog, cwd, local):
     """A token mentioning a protected name: is it a secret file (vs a clean committed one / not a file)?"""
     w = normalize(word).lstrip("<>")
     if prog == "git" and re.match(r"^[^:\s]+:[^\s]", w):
-        # git show REV:path -> committed content (policy: no real secrets) - unless it visibly holds one
+        # git show REV:path -> committed content (policy: no real secrets) - unless it visibly holds one.
+        # A stash holds uncommitted work, so REV=stash@{N} is as good as reading the file.
+        rev, path = w.split(":", 1)
+        if STASH_REV.fullmatch(rev) and is_protected(path):
+            return True
         return local and committed_has_secret(w, cwd)
     names = mentioned_protected(w, cwd)
     if any(is_strict(n) for n in names):
@@ -604,11 +609,56 @@ def bash_violation(raw, cwd, depth=0):
             return (f"committed secrets file(s) with local changes: {', '.join(dirty[:5])}; this output could "
                     "reveal them. Append exclusions, e.g.: -- . ':!**/.env*' ':!**/parameters*.yml' "
                     "(or use --stat / --name-only).")
-    return None
+    return stash_violation(cmd, raw, cwd)
 
 
 GIT_WORKTREE = re.compile(r"\bgit\s+(?:-C\s+\S+\s+)?(?:diff|grep|stash\s+show)\b")
 GIT_SAFE = re.compile(r"--(?:stat|name-only|name-status|shortstat|numstat|summary)\b")
+
+# A stash holds uncommitted changes (and `stash -u` untracked files): commands that print its content
+# leak protected files even when the working tree is clean.
+_GIT = r"\bgit\s+(?:-C\s+\S+\s+)?"
+_REST = r"[^|;&\n]*"
+_PATCH = r"(?:\s-p\b|\s-u\b|--patch\b)"
+STASH_REV = re.compile(r"(?:refs/)?stash(?:@\{[^}\s]*\})?(?:[\^~]\d*)*")
+_STASH_REF = r"(?<![\w/.-])(?:refs/)?stash(?:@\{[^}\s]*\})?(?:[\^~]\d*)*(?![\w:@{/^~]|\.[A-Za-z])"
+STASH_SHOW = re.compile(_GIT + r"stash\s+show\b" + _REST)
+STASH_PRINTS = re.compile(
+    _GIT + r"(?:show|diff)\b" + _REST + _STASH_REF
+    + r"|" + _GIT + r"(?:log|reflog)\b(?=" + _REST + _PATCH + r")(?=" + _REST
+    + r"(?:--all\b|\s-g\b|--walk-reflogs\b|" + _STASH_REF + r"))")
+STASH_NAMES = re.compile(r"--name-(?:only|status)\b")
+
+
+def stash_patch_shown(cmd, cwd):
+    """`git stash show` prints a patch with -p/--patch, or by default if stash.showPatch is set."""
+    m = STASH_SHOW.search(cmd)
+    if not m:
+        return False
+    if re.search(_PATCH, m.group(0)):
+        return True
+    if GIT_SAFE.search(m.group(0)):
+        return False
+    try:
+        return subprocess.run(["git", "-C", cwd, "config", "--get", "stash.showPatch"], capture_output=True,
+                              text=True, timeout=3).stdout.strip().lower() in ("true", "yes", "on", "1")
+    except Exception:
+        return True
+
+
+def stash_violation(cmd, raw, cwd):
+    """Command prints stash content while the stash touches protected files."""
+    if not (STASH_PRINTS.search(cmd) or stash_patch_shown(cmd, cwd)):
+        return None
+    # --stat etc. replace the patch, but combined with an explicit -p they still print it
+    safe = STASH_NAMES if re.search(_PATCH, cmd) else GIT_SAFE
+    if safe.search(cmd) or re.search(r":(?:!|\^|\(exclude[^)]*\))", raw):
+        return None
+    files = stash_protected(cwd)
+    if files:
+        return (f"stash entries touch secrets file(s): {', '.join(files[:5])}; this output could reveal them. "
+                "Use --stat / --name-only, or append exclusions, e.g.: -- . ':!**/.env*'.")
+    return None
 
 
 def check_bash(ti, cwd):

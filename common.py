@@ -209,8 +209,10 @@ def file_has_secret(full: str, limit: int = 1 << 20) -> bool:
 
 @functools.lru_cache(maxsize=256)
 def tracked_clean(path: str) -> bool:
-    """True if path is committed to git, has no staged/unstaged changes vs HEAD, and holds no
-    recognizable credential (a private key or token committed by mistake stays protected)."""
+    """True if path is committed to git and its bytes are identical to the HEAD blob, and it holds no
+    recognizable credential (a private key or token committed by mistake stays protected).
+    `git diff HEAD` is not enough: skip-worktree/assume-unchanged hide edits, and clean/smudge
+    filters (git-crypt) make the decrypted worktree differ from the blob while diff stays quiet."""
     full = os.path.abspath(os.path.expanduser(path))
     if not os.path.isfile(full):
         return False
@@ -218,7 +220,11 @@ def tracked_clean(path: str) -> bool:
     try:
         if _git(["ls-files", "--error-unmatch", "--", name], d).returncode != 0:
             return False
-        if _git(["diff", "--quiet", "HEAD", "--", name], d).returncode != 0:
+        work = _git(["hash-object", "--no-filters", "--", name], d)
+        blob = _git(["rev-parse", f"HEAD:./{name}"], d)
+        if work.returncode != 0 or blob.returncode != 0 or not work.stdout.strip():
+            return False
+        if work.stdout.strip() != blob.stdout.strip():
             return False
     except Exception:
         return False
@@ -263,6 +269,29 @@ def dirty_tracked_protected(cwd: str):
     except Exception:
         return []
     return [e[3:] for e in out.split("\0") if len(e) > 3 and is_protected(e[3:])]
+
+
+def stash_protected(cwd: str):
+    """Protected paths touched by any stash entry (tracked changes and `stash -u` untracked files);
+    `git stash show -p` / `git show stash@{N}` print them. Unreadable stash => treated as protected."""
+    try:
+        refs = _git(["stash", "list", "--format=%gd"], cwd)
+        if refs.returncode != 0:
+            return [] if _git(["rev-parse", "--git-dir"], cwd).returncode != 0 else ["(unreadable stash)"]
+        found = []
+        for ref in refs.stdout.split():
+            # ref^1 is the base commit, ref^3 (only with -u) holds the untracked files
+            cmds = [["diff", "--name-only", "-z", f"{ref}^1", ref]]
+            if _git(["rev-parse", "--verify", "-q", f"{ref}^3"], cwd).returncode == 0:
+                cmds.append(["ls-tree", "-r", "--name-only", "-z", f"{ref}^3"])
+            for args in cmds:
+                out = _git(args, cwd)
+                if out.returncode != 0:
+                    return ["(unreadable stash)"]
+                found += [p for p in out.stdout.split("\0") if p and is_protected(p) and p not in found]
+        return found
+    except Exception:
+        return ["(unreadable stash)"]
 
 
 def is_yaml(path: str) -> bool:

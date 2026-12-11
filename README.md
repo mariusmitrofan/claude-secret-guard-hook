@@ -17,7 +17,8 @@ agent inspect and change those files **without ever seeing the values**.
 | MCP and other tools (`mcp__*`, `SendUserFile`, ...) with a path argument pointing at a protected file, or a `command` / `code` argument that breaks the Bash rules | denied |
 | Creating a protected file that **does not exist yet** (`Write`, `cp X.dist .env`, `cat > .env <<EOF`, `openssl genrsa -out new.key`) | allowed |
 | Overwriting an existing protected file | denied, so use `envctl set` |
-| Protected files committed to git, unchanged vs `HEAD` **and without a recognizable credential** | readable (by policy they hold no real secrets) |
+| Protected files committed to git, unchanged vs `HEAD` **and without a recognizable credential** (unchanged means byte-identical to the `HEAD` blob: `skip-worktree` / `assume-unchanged` files and files a clean/smudge filter such as git-crypt decrypts count as changed) | readable (by policy they hold no real secrets) |
+| Stash content that touches protected files (`git stash show -p`, `git show stash@{0}`, `git diff stash@{0}`, `git log -p --all`) | treated like local changes: denied unless you use `--stat` / `--name-only` or exclusions (`':!.env'`) |
 | `*.dist`, `*.example`, `*.sample`, `*.template`, `*.tpl`, `*.pub` | always readable |
 | Changing the hook files, its config or `~/.claude/settings*` | denied |
 
