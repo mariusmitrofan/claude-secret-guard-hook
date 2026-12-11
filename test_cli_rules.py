@@ -51,6 +51,8 @@ DENY = [
     # inline code
     "awk 'BEGIN{print ENVIRON[\"A\"]}'", "jq -n env", "jq -n '$ENV'", "jq -n 'env'", "jq -n env.HOME",
     "jq -n '$ENV.PATH'",
+    # r0:F11: string interpolation is jq code
+    "jq -n '\"\\(env)\"'", "jq -n '\"x\\(env.HOME)\"'", "jq -n '\"a\\(\"b\\($ENV)\")\"'",
     # git
     "git credential fill",
     # inside a pipeline / after another command
@@ -121,6 +123,7 @@ ALLOW = [
     "jq .env file.json", "jq --arg a b .env f.json", "jq -r .env f.json", "jq '.env | keys' f.json",
     "jq --arg env prod .a f.json", "jq '.[] | select(.name == \"env\")' f.json", "jq '{env: .x}' f.json",
     "jq -n --arg k env '$k'", "jq '.a | env_name' f.json",
+    "jq -n '\"\\(.a) env\"'", "jq '\"\\(.env)\"' f.json",
     "cat <<EOF > notes.md\nvault read secret/x\nps e\nenv\nprintenv\nEOF",
     "cat <<'EOF' > notes.md\nkubectl get secret x -o yaml\nEOF", "git commit -F - <<EOF\nuse env\nEOF",
     "git commit -m \"$(cat <<'EOF'\nfix: don't print env\nEOF\n)\"",

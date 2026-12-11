@@ -568,6 +568,43 @@ def _jq_filter_pos(args):
     return None
 
 
+def _jq_code(prog):
+    """A jq program with string literals blanked out, except the code inside `\\( ... )` interpolations."""
+    out, i, n = [], 0, len(prog)
+    stack = []  # one entry per open string (None) / interpolation (paren depth)
+    while i < n:
+        c = prog[i]
+        if stack and stack[-1] is None:  # inside a string literal
+            if c == "\\" and prog[i + 1:i + 2] == "(":
+                stack.append(0)
+                out.append(" ")
+                i += 2
+                continue
+            if c == "\\":
+                i += 1
+            elif c == '"':
+                stack.pop()
+            i += 1
+            continue
+        if c == '"':
+            stack.append(None)
+            out.append('""')
+        elif stack and c == "(":
+            stack[-1] += 1
+            out.append(c)
+        elif stack and c == ")":
+            if stack[-1] == 0:
+                stack.pop()
+                out.append(" ")
+            else:
+                stack[-1] -= 1
+                out.append(c)
+        else:
+            out.append(c)
+        i += 1
+    return "".join(out)
+
+
 def _jq_prints(args):
     i = 0
     while i < len(args):
@@ -577,7 +614,7 @@ def _jq_prints(args):
         if a in JQ_VALUE_ARGS:
             i += JQ_VALUE_ARGS[a]
         elif not a.startswith("-") or a == "-":
-            return "jq can print the environment" if JQ_ENV.search(re.sub(r'"(?:[^"\\]|\\.)*"', '""', a)) else None
+            return "jq can print the environment" if JQ_ENV.search(_jq_code(a)) else None
     return None
 
 
