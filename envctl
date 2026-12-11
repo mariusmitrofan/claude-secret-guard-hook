@@ -24,7 +24,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-from common import find_protected, is_yaml  # noqa: E402
+from common import find_protected, is_protected, is_yaml, load_config  # noqa: E402
 
 
 class UserError(Exception):
@@ -41,14 +41,17 @@ def read_lines(path):
 
 
 def write_lines(path, lines):
-    mode = os.stat(path).st_mode & 0o7777 if os.path.exists(path) else 0o600
-    d = os.path.dirname(os.path.abspath(path))
-    fd, tmp = tempfile.mkstemp(dir=d, prefix=".envctl-")
+    # Write through symlinks (keep the link, update its target) and name the temp file so a
+    # leftover still matches the protected *.env pattern.
+    real = os.path.realpath(path)
+    mode = os.stat(real).st_mode & 0o7777 if os.path.exists(real) else 0o600
+    d = os.path.dirname(real)
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=".envctl-", suffix=".env")
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
             fh.writelines(lines)
         os.chmod(tmp, mode)
-        os.replace(tmp, path)
+        os.replace(tmp, real)
     except BaseException:
         if os.path.exists(tmp):
             os.unlink(tmp)
@@ -456,6 +459,10 @@ def take_value(rest):
 
 
 def do_set(path, key, value, raw):
+    # A value written to an unprotected file would be readable, defeating the guard.
+    if not is_protected(path):
+        raise UserError(f"{path}: not a protected secrets file; envctl only writes values into "
+                        "protected files (a value written elsewhere would be readable)")
     if is_yaml(path):
         lines, status = yaml_set(path, key, value, raw)
     else:
@@ -509,6 +516,7 @@ def main(argv):
     if len(argv) < 2 or argv[1] in ("-h", "--help", "help") or argv[1] not in COMMANDS:
         print(__doc__.strip())
         return 0 if len(argv) >= 2 and argv[1] in ("-h", "--help", "help") else 2
+    load_config(os.getcwd())
     try:
         return COMMANDS[argv[1]](argv[2:]) or 0
     except UserError as e:
