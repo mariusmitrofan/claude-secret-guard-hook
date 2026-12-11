@@ -21,7 +21,7 @@ agent inspect and change those files **without ever seeing the values**.
 | Protected files committed to git, unchanged vs `HEAD` **and without a recognizable credential** (unchanged means byte-identical to the `HEAD` blob: `skip-worktree` / `assume-unchanged` files and files a clean/smudge filter such as git-crypt decrypts count as changed) | readable (by policy they hold no real secrets) |
 | Stash content that touches protected files (`git stash show -p`, `git show stash@{0}`, `git diff stash@{0}`, `git log -p --all`, also via `git -C repo`, `cd repo &&`, `GIT_DIR=`, a stash commit sha, `git archive` / `format-patch` / `grep`; found by commit id, per git invocation) | treated like local changes: denied unless you use `--stat` / `--name-only` or exclusions that cover every protected file (`':!.env'`) |
 | `*.dist`, `*.example`, `*.sample`, `*.template`, `*.tpl`, `*.pub` | always readable |
-| Changing the hook files, its config or `~/.claude/settings*` | denied |
+| Changing the hook files, its config, `~/.claude/settings*` or a project's `.claude/settings*.json` (also via a symlinked `.claude`, or moving / linking / removing the `.claude` dir; writing the hook kill-switch key, even JSON-escaped) | denied |
 
 ### Protected files
 

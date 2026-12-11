@@ -36,6 +36,30 @@ def settings_tests(d):
             t.hook("Write", {"file_path": os.path.join(proj, ".claude", "notes.json"), "content": "{}"}, proj) == "allow")
 
 
+def settings_path_tests(d):
+    """Symlinked .claude dir, bare .claude dir operations, decoded kill-switch (round 2 section E)."""
+    base = os.path.join(d, "e")
+    proj = os.path.join(base, "proj")
+    os.makedirs(os.path.join(base, "elsewhere"))
+    os.makedirs(proj)
+    os.symlink("../elsewhere", os.path.join(proj, ".claude"))
+    t.check("Write via symlinked .claude dir to settings.local.json denied",
+            t.hook("Write", {"file_path": os.path.join(proj, ".claude", "settings.local.json"), "content": "{}"}, proj) == "deny")
+    for cmd in ("echo '{}' > .claude/settings.local.json", "cp x.json .claude/settings.json", "mv .claude x",
+                "ln -s ../evil .claude", "rm -rf .claude"):
+        t.check(f"Bash {cmd!r} denied", t.hook("Bash", {"command": cmd}, proj) == "deny")
+    for cmd in ("cat .claude/settings.json", "ls .claude"):
+        t.check(f"Bash {cmd!r} allowed", t.hook("Bash", {"command": cmd}, proj) == "allow")
+    other = os.path.join(base, "some", "other.json")
+    key = '{"disable\\u0041llHooks": true}'
+    t.check("Write other.json with unicode-escaped kill-switch key denied",
+            t.hook("Write", {"file_path": other, "content": key}, proj) == "deny")
+    t.check("MultiEdit other.json with unicode-escaped kill-switch in an edit denied",
+            t.hook("MultiEdit", {"file_path": other, "edits": [{"old_string": "a", "new_string": key}]}, proj) == "deny")
+    t.check("Write other.json with ordinary JSON allowed",
+            t.hook("Write", {"file_path": other, "content": '{"a": 1}'}, proj) == "allow")
+
+
 def bin_tests(d):
     repo = os.path.join(d, "repo")
     os.makedirs(repo)
@@ -63,6 +87,12 @@ def bin_tests(d):
     write(os.path.join(repo2, "bin", "console"), "#!/usr/bin/env php\n<?php echo getenv('APP_ENV');\n")
     git(repo2, "add", "bin/console")
     git(repo2, "commit", "-q", "-m", "init")
+    write(os.path.join(repo, "bin", "x.js"), "console.log(process.env.valueOf())\n")
+    t.check("gitignored bin/x.js calling process.env.valueOf() is denied",
+            t.hook("Bash", {"command": "node bin/x.js"}, repo) == "deny")
+    write(os.path.join(repo, "bin", "y.js"), "console.log(process.env.APP_ENV)\n")
+    t.check("gitignored bin/y.js reading process.env.APP_ENV stays allowed",
+            t.hook("Bash", {"command": "node bin/y.js"}, repo) == "allow")
     t.check("committed unchanged bin/console allowed",
             t.hook("Bash", {"command": "php bin/console cache:clear"}, repo2) == "allow")
 
@@ -71,6 +101,7 @@ def main():
     d = tempfile.mkdtemp(prefix="sg-guard-")
     try:
         settings_tests(d)
+        settings_path_tests(d)
         bin_tests(d)
     finally:
         shutil.rmtree(d)

@@ -60,9 +60,33 @@ def allow():
 
 
 def is_guard_file(path):
-    full = os.path.realpath(os.path.expanduser(path))
-    return (full.startswith(GUARD_DIR + os.sep) or full.startswith(USER_SETTINGS)
-            or fnmatch.fnmatch(full, PROJECT_SETTINGS) or is_config_file(full))
+    # Judge the spelled path (abspath) as well as the resolved one: a symlinked .claude dir
+    # resolves away from */.claude/settings*.json although Claude Code reads it through the link.
+    p = os.path.expanduser(path)
+    return any(full.startswith(GUARD_DIR + os.sep) or full.startswith(USER_SETTINGS)
+               or fnmatch.fnmatch(full, PROJECT_SETTINGS) or is_config_file(full)
+               for full in (os.path.abspath(p), os.path.realpath(p)))
+
+
+def _json_mentions(node, needle):
+    """Needle among the keys or string values of a decoded JSON document, at any depth."""
+    if isinstance(node, dict):
+        return any(needle in k or _json_mentions(v, needle) for k, v in node.items())
+    if isinstance(node, list):
+        return any(_json_mentions(v, needle) for v in node)
+    return isinstance(node, str) and (needle in node or _json_mentions_text(node, needle))
+
+
+def _json_mentions_text(text, needle):
+    try:
+        return _json_mentions(json.loads(text), needle)
+    except ValueError:
+        return False
+
+
+def writes_kill_switch(ti):
+    """The kill-switch key in the raw payload or, JSON-decoded, in written content (\\u0041-style escapes)."""
+    return DAH in json.dumps(ti) or _json_mentions(ti, DAH)
 
 
 GUARD_MSG = "secret-guard files, its config and user settings are off-limits to the agent. Ask the user to change them."
@@ -82,7 +106,7 @@ def check_file_tool(tool, ti, cwd):
     if tool != "Read":
         if is_guard_file(path):
             deny(GUARD_MSG)
-        if DAH in json.dumps(ti):
+        if writes_kill_switch(ti):
             deny("writing the hook kill-switch is not allowed. Ask the user.")
     allow()
 
@@ -292,7 +316,8 @@ SHELLS = {"sh", "bash", "zsh", "dash", "ash"}
 EXECERS = {"docker", "docker-compose", "podman", "kubectl", "ssh"}
 WRITE_HINTS = re.compile(
     r"(?:>|\bsed\s+-i|(?:^|[\s;&|(])(?:cp|mv|rm|ln|tee|chmod|chown|truncate|install|perl|jq|python\d?(?:\.\d+)?)(?=\s|$))")
-GUARD_PATHS = re.compile(r"hooks/secret-guard|\.claude/settings|\.config/secret-guard|\.secret-guard\.json")
+GUARD_PATHS = re.compile(r"hooks/secret-guard|\.claude/settings|\.config/secret-guard|\.secret-guard\.json"
+                         r"|(?:^|[\s/\"'=])\.claude(?=[\s\"';&|)]|$)")  # bare .claude dir: moving/linking it moves its settings
 # When present, relative paths in the command may not refer to the host's cwd.
 NONLOCAL = re.compile(r"(?:^|[\s;&|(])(?:cd|pushd|docker|docker-compose|podman|kubectl|ssh|scp|rsync|sh|bash|zsh|xargs)(?=\s|$)|\bgit\s+-C\b")
 
@@ -824,7 +849,7 @@ def script_of(seg, idx):
 
 NAMED_ENV_READ = re.compile(
     r"""(?:\bgetenv\s*\(|\$_(?:ENV|SERVER)\[|\bos\.environ(?:\.get\s*\(|\s*\[)|\bos\.getenv\s*\("""
-    r"""|\bprocess\.env\s*\[|\bENV\[)\s*(['"])(\w+)\1\s*[\])]?|\bprocess\.env\.(\w+)""")
+    r"""|\bprocess\.env\s*\[|\bENV\[)\s*(['"])(\w+)\1\s*[\])]?|\bprocess\.env\.(\w+)\b(?!\s*\()""")  # not a method call (.valueOf())
 
 
 def bin_env_read(src):
@@ -1306,7 +1331,7 @@ def check_generic(tool, ti, cwd):
             deny(f"{tool} would access the protected secrets file {os.path.basename(full)}. {HELP}")
         if writes and is_guard_file(full):
             deny(f"{tool}: {GUARD_MSG}")
-    if writes and DAH in json.dumps(ti):
+    if writes and writes_kill_switch(ti):
         deny("writing the hook kill-switch is not allowed. Ask the user.")
     allow()
 
