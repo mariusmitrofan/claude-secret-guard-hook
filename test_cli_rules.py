@@ -9,6 +9,8 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import test_secret_guard as t  # noqa: E402
 
 DENY = [
+    # ash is a shell too: the git section must not shadow the module-level SHELLS (r0:F8)
+    "ash -c printenv", "ash -c env", "echo 'vault read x' | ash",
     # kubernetes
     "kubectl get secret x -o yaml", "kubectl get secret x -o json", "kubectl get secret x -ojson",
     "kubectl get secret x -o jsonpath={.data}", "kubectl get secret x --output=jsonpath={.data.pw}",

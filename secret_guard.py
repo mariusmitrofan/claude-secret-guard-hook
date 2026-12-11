@@ -1004,7 +1004,7 @@ def bash_violation(raw, cwd, depth=0):
 GIT_VALUE_OPTS = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env", "--attr-source"}
 GIT_PATHSPEC_OPTS = {"--literal-pathspecs", "--glob-pathspecs", "--noglob-pathspecs", "--icase-pathspecs"}
 STASH_REV = re.compile(r"(?:refs/)?stash(?:@\{[^}\s]*\})?(?:[\^~]\d*)*")  # by name: only for an unknown repo
-SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "eval"}
+GIT_STRING_RUNNERS = SHELLS | {"ksh", "eval"}  # shells that take git inside a string; SHELLS itself stays intact
 UNKNOWN = object()  # a config value that cannot be known statically (--config-env=K=VAR with VAR unset)
 ARG_FEEDERS = {"xargs", "parallel", "find"}  # run git with arguments (revisions) supplied at run time
 GitCall = collections.namedtuple("GitCall", "repo sub args cfg cfg_unknown namespace fed", defaults=(False,))
@@ -1365,7 +1365,7 @@ def _git_walk(segs, bases, depth):
             if r:
                 return r
         # git inside a quoted string: bash -c 'cd repo && git show stash@{0}', eval "..."
-        for w in seg if program_of(seg)[0] in SHELLS else ():
+        for w in seg if program_of(seg)[0] in GIT_STRING_RUNNERS else ():
             if depth < 2 and re.search(r"\s", w) and "git" in w:
                 try:
                     inner = list(segments(tokenize(_hoist_substitutions(w))))
