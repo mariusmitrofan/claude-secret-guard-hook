@@ -27,8 +27,9 @@ import sys
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
 from common import (CANONICAL_NAMES, KNOWN_TOKENS, committed_has_secret,  # noqa: E402
-                    dirty_tracked_protected, find_protected, is_config_file, is_protected, is_secret, is_strict,
-                    load_config, mention_forms, mentioned_protected, stash_protected, tracked_clean, trusted_code)
+                    dirty_tracked_protected, find_protected, is_config_file, is_protected, is_secret, is_secret_path,
+                    is_strict, load_config, mention_forms, mentioned_protected, resolves_to_secret, stash_protected,
+                    tracked_clean, trusted_code)
 
 HELP = ("Use `envctl` instead: envctl ls | keys FILE | has FILE KEY | "
         "set FILE KEY VALUE|--generate|--stdin|--from-env VAR | copy SRC KEY DST | unset FILE KEY. "
@@ -71,7 +72,7 @@ def check_file_tool(tool, ti, cwd):
     path = ti.get("file_path") or ti.get("notebook_path") or ""
     if path and not os.path.isabs(path):
         path = os.path.join(cwd, path)
-    if is_secret(path) and not (tool == "Write" and not os.path.lexists(path)):
+    if is_secret_path(path) and not (tool == "Write" and not os.path.lexists(path)):
         # Creating a protected file that doesn't exist yet reveals nothing: allowed.
         # Overwriting an existing one (or Read/Edit) stays denied.
         verb = "read" if tool == "Read" else "modify"
@@ -105,14 +106,14 @@ def check_grep(ti, cwd):
     path = ti.get("path") or cwd
     if not os.path.isabs(path):
         path = os.path.join(cwd, path)
-    if is_secret(path):
+    if is_secret_path(path):
         deny(f"{os.path.basename(path)} is a protected secrets file; searching it would reveal values. {HELP}")
     if not os.path.isdir(path):
         allow()
     gtype = (ti.get("type") or "").lower()
     if gtype and gtype not in GREP_TYPES:
         allow()  # protected files never belong to other rg types
-    candidates = list(find_protected(path))
+    candidates = list(find_protected(path, grep=True))
     if gtype:
         candidates = [c for c in candidates if c.endswith(GREP_TYPES[gtype])]
     glob = ti.get("glob")
@@ -425,6 +426,12 @@ def word_is_secret(word, prog, cwd, local):
     return False
 
 
+def word_links_secret(word, cwd):
+    """A word naming an innocuous-looking path that resolves (symlink) to a secret file."""
+    w = _strip_opt(normalize(word).lstrip("<>"))
+    return bool(w) and not w.startswith("-") and resolves_to_secret(os.path.join(cwd, os.path.expanduser(w)))
+
+
 CREATE_PROGS = {"cp", "install"}  # last argument is the destination
 
 
@@ -576,6 +583,9 @@ def bash_violation(raw, cwd, depth=0):
         if secret_words:
             names = sorted({n for w in secret_words for n in mentioned_protected(normalize(w), cwd)})
             return f"command touches protected secrets file(s): {', '.join(names)}. {HELP}"
+        linked = [w for w in words if local and word_links_secret(w, cwd)]
+        if linked:
+            return f"{linked[0]} is a symlink to a protected secrets file. {HELP}"
         globbed = [t for t in words if glob_hits_protected(t, cwd, local)]
         if globbed:
             return (f"the glob {globbed[0]!r} could expand to a protected secrets file (e.g. .env, parameters.yml, "
@@ -702,7 +712,8 @@ def check_generic(tool, ti, cwd):
         if p.startswith("file://"):
             p = p[7:]
         full = os.path.join(cwd, os.path.expanduser(p))
-        if is_protected(full) and (os.path.lexists(full) or is_strict(full)) and not tracked_clean(full):
+        if (is_protected(full) and (os.path.lexists(full) or is_strict(full)) and not tracked_clean(full)
+                or resolves_to_secret(full)):
             deny(f"{tool} would access the protected secrets file {os.path.basename(full)}. {HELP}")
         if writes and is_guard_file(full):
             deny(f"{tool}: {GUARD_MSG}")

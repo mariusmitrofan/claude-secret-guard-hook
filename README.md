@@ -25,15 +25,19 @@ agent inspect and change those files **without ever seeing the values**.
 ### Protected files
 
 * **Env / parameters** (denied in shell commands even if the file doesn't exist locally, since it
-  may exist in a container): `.env`, `.env.*`, `*.env`, `parameters*.yml`, Symfony vault keys and
-  compiled containers.
+  may exist in a container): `.env`, `.env.*`, `.envrc` (direnv), `*.env`, `parameters*.yml`,
+  Symfony vault keys and compiled containers.
 * **Credential files** (denied when the file exists): `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`,
   `*.keystore`, `*.keytab`, `*.ppk`, `*.p8`, `id_rsa` / `id_ed25519` / ..., `credentials.json`,
   `*-credentials.json`, `client_secret*.json`, `service-account*.json`, `*-key.json`,
   `secrets.json`, Composer `auth.json`, `.npmrc`, `.pypirc`, `.netrc`, `.pgpass`, `.my.cnf`,
-  `.git-credentials`, `.htpasswd`, `.vault-token`, `secrets.yml`.
+  `.git-credentials`, `.htpasswd`, `.vault-token`, `secrets.yml`, `secrets.*.yml` / `secrets-*.yml`
+  (and `.yaml`), Terraform / OpenTofu `*.tfstate`, `*.tfstate.backup`, `*.tfvars`, `*.tfvars.json`,
+  `credentials.tfrc.json`, `.terraformrc`, `.mcp.json`, `kubeconfig`, `*.kubeconfig`.
 * **Paths**: `~/.ssh/id_*`, `~/.aws/credentials`, `~/.kube/config`, `~/.docker/config.json`,
-  gcloud credentials, `~/.config/gh/hosts.yml`, `/proc/*/environ`.
+  gcloud credentials, `~/.config/gh/hosts.yml`, `~/.claude.json`, `~/.aws/sso/cache/*`,
+  `~/.aws/cli/cache/*`, `~/.azure/*`, `~/.terraform.d/credentials.tfrc.json`, `/proc/*/environ`.
+* **Symlinks** are resolved: a link such as `notes.txt -> .env` is judged by its target.
 
 ### Custom patterns
 

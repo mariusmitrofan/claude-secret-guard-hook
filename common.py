@@ -27,6 +27,7 @@ import subprocess
 # does not exist on the host (it may exist inside a container, after a cd, ...).
 STRICT = [
     ".env",
+    ".envrc",            # direnv: exports secrets into the shell
     ".env.*",            # .env.local, .env.prod, .env.local.php (Symfony dump-env) ...
     "*.env",             # docker env_file style: prod.env, db.env
     "parameters.yml",
@@ -57,6 +58,12 @@ CREDENTIAL_FILES = [
     ".npmrc", ".yarnrc.yml", ".pypirc", ".netrc", "_netrc", ".pgpass", ".my.cnf", ".mylogin.cnf",
     ".git-credentials", ".htpasswd", ".dockercfg", ".vault-token", ".boto", ".s3cfg",
     "secrets.yml", "secrets.yaml",
+    "secrets.*.yaml", "secrets.*.yml", "secrets-*.yaml", "secrets-*.yml",
+    # Terraform / OpenTofu: state holds every resource attribute in plain text
+    "[!.]*.tfstate", "[!.]*.tfstate.backup", "[!.]*.tfvars", "[!.]*.tfvars.json", "credentials.tfrc.json",
+    ".terraformrc",
+    ".mcp.json",         # MCP server definitions carry tokens in env / headers
+    "kubeconfig", "[!.]*.kubeconfig",
 ]
 PROTECTED = STRICT + CREDENTIAL_FILES
 
@@ -81,6 +88,11 @@ PROTECTED_PATHS = [
     "*/.config/gcloud/legacy_credentials/*",
     "*/.config/gh/hosts.yml",
     "*/.claude/.credentials.json",
+    "*/.claude.json",
+    "*/.aws/sso/cache/*",
+    "*/.aws/cli/cache/*",
+    "*/.azure/*",
+    "*/.terraform.d/credentials.tfrc.json",
 ]
 
 # Config files that change what is protected: the agent may not write them.
@@ -89,7 +101,7 @@ PROJECT_CONFIG_NAME = ".secret-guard.json"
 
 # Names used to test whether a shell glob could expand to a protected file.
 CANONICAL_NAMES = [
-    ".env", ".env.local", ".env.prod", ".env.dev", ".env.test",
+    ".env", ".envrc", ".env.local", ".env.prod", ".env.dev", ".env.test",
     ".env.staging", ".env.production", ".env.local.php", "prod.env",
     "parameters.yml", "parameters.yaml", "parameters_prod.yml",
     "appDevDebugProjectContainer.php", "appProdProjectContainer.php",
@@ -262,6 +274,19 @@ def is_secret(path: str) -> bool:
     return is_protected(path) and not tracked_clean(path)
 
 
+def resolves_to_secret(path: str) -> bool:
+    """path is a symlink (or sits below one) whose existing target is a secret: `notes.txt -> .env`.
+    The clean-in-git decision is made on the target, not on the innocent-looking link name."""
+    full = os.path.abspath(os.path.expanduser(path))
+    real = os.path.realpath(full)
+    return real != full and os.path.exists(real) and is_secret(real)
+
+
+def is_secret_path(path: str) -> bool:
+    """The given path or whatever it resolves to is a secret."""
+    return is_secret(path) or resolves_to_secret(path)
+
+
 def dirty_tracked_protected(cwd: str):
     """Committed protected files that currently have local changes (shown by git diff/grep)."""
     try:
@@ -298,8 +323,22 @@ def is_yaml(path: str) -> bool:
     return path.endswith((".yml", ".yaml"))
 
 
-def find_protected(root: str, max_depth: int = 6, max_entries: int = 50000):
-    """Yield protected files under root (shallow, skipping heavy dirs)."""
+def _skippable(dirpath, name, grep):
+    """Prune a SKIP_DIRS entry. The Grep pre-scan prunes only what git ignores (a non-ignored build/
+    or vendor/ is searched by rg, so it must be scanned too); outside git, or on any git failure, prune."""
+    if name not in SKIP_DIRS:
+        return False
+    if not grep or name == ".git":
+        return True
+    try:
+        return _git(["check-ignore", "-q", "--", name], dirpath).returncode != 1
+    except Exception:
+        return True
+
+
+def find_protected(root: str, max_depth: int = 6, max_entries: int = 50000, grep: bool = False):
+    """Yield protected files under root (shallow, skipping heavy dirs). grep=True is the Grep tool's
+    pre-scan: no depth limit, and SKIP_DIRS entries are only pruned when git ignores them."""
     root = os.path.abspath(os.path.expanduser(root))
     if os.path.isfile(root):
         if is_protected(root):
@@ -309,7 +348,7 @@ def find_protected(root: str, max_depth: int = 6, max_entries: int = 50000):
     seen = 0
     for dirpath, dirnames, filenames in os.walk(root):
         depth = dirpath.count("/") - base_depth
-        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and depth < max_depth]
+        dirnames[:] = [d for d in dirnames if not _skippable(dirpath, d, grep) and (grep or depth < max_depth)]
         for f in filenames:
             seen += 1
             if seen > max_entries:
@@ -327,6 +366,7 @@ _B = rf"(?:^|(?<=[{_BOUND}]))"
 NAME_RE = re.compile(
     _B + r"(?:"
     r"\.env(?:\.[\w.-]+)?"
+    r"|\.envrc"
     r"|[\w-]+\.env"
     r"|parameters(?:_[\w-]+)?\.ya?ml(?:\.[\w-]+)?"
     r"|[\w-]+\.decrypt\.private\.php"
