@@ -73,6 +73,10 @@ envctl copy  SRC KEY DST [DST_KEY]         copy a value between files without sh
 envctl unset FILE KEY
 ```
 
+`set`, `copy` and `unset` only write protected files: the built-in patterns plus your user
+config. A project `.secret-guard.json` is not consulted for writes, whatever the current
+directory, and a symlink's target must itself be protected.
+
 ## Install
 
 ```bash

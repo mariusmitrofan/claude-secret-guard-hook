@@ -463,11 +463,20 @@ def take_value(rest):
     return rest[0], raw, None
 
 
-def do_set(path, key, value, raw):
-    # A value written to an unprotected file would be readable, defeating the guard.
+def require_writable(path):
+    # One gate for set / copy / unset. A value written to an unprotected file would be readable,
+    # defeating the guard, so both the given name and what it resolves to must be protected.
     if not is_protected(path):
         raise UserError(f"{path}: not a protected secrets file; envctl only writes values into "
                         "protected files (a value written elsewhere would be readable)")
+    real = os.path.realpath(path)
+    if not is_protected(real):
+        raise UserError(f"{path}: resolves to {real}, which is not a protected secrets file; "
+                        "envctl will not write values there")
+
+
+def do_set(path, key, value, raw):
+    require_writable(path)
     if is_yaml(path):
         lines, status = yaml_set(path, key, value, raw)
     else:
@@ -505,6 +514,7 @@ def cmd_unset(args):
     if len(args) != 2:
         raise UserError("usage: envctl unset FILE KEY")
     path, key = args
+    require_writable(path)
     lines, n = (yaml_unset if is_yaml(path) else dotenv_unset)(path, key)
     if n:
         write_lines(path, lines)
@@ -513,6 +523,7 @@ def cmd_unset(args):
         print(f"{key}: not defined in {path} (nothing to do)")
 
 
+WRITERS = ("set", "copy", "unset")
 COMMANDS = {"ls": cmd_ls, "keys": cmd_keys, "has": cmd_has, "set": cmd_set,
             "copy": cmd_copy, "unset": cmd_unset}
 
@@ -521,7 +532,10 @@ def main(argv):
     if len(argv) < 2 or argv[1] in ("-h", "--help", "help") or argv[1] not in COMMANDS:
         print(__doc__.strip())
         return 0 if len(argv) >= 2 and argv[1] in ("-h", "--help", "help") else 2
-    load_config(os.getcwd())
+    # Writes are gated on built-in + user patterns only: a project .secret-guard.json (repo
+    # content, possibly agent-written) must not widen where envctl may put values, and the
+    # result must not depend on the cwd. Reads (ls) still honor the project config.
+    load_config(None if argv[1] in WRITERS else os.getcwd())
     try:
         return COMMANDS[argv[1]](argv[2:]) or 0
     except UserError as e:

@@ -68,6 +68,28 @@ def main():
                 p.stdout + p.stderr)
         t.check("no value leak: custom pattern run", t.SENTINEL not in p.stdout + p.stderr)
 
+        # the write gate ignores the project .secret-guard.json: a repo must not widen what envctl writes
+        pj = f"{d}/proj"
+        os.mkdir(pj)
+        json.dump({"protected": ["*.txt"]}, open(f"{pj}/.secret-guard.json", "w"))
+        for verb, args in (("set", ("notes.txt", "K", "--generate")), ("copy", (".env", "DB_PASSWORD", "notes.txt"))):
+            if verb == "copy":
+                open(f"{pj}/.env", "w").write(t.ENV)
+            rc, out = t.envctl(verb, *args, cwd=pj)
+            t.check(f"{verb} into project-config-only *.txt refused", rc != 0, out)
+            t.check(f"{verb} into project-config-only *.txt creates nothing", not os.path.exists(f"{pj}/notes.txt"))
+        open(f"{pj}/old.txt", "w").write("K=1\n")
+        rc, _ = t.envctl("unset", "old.txt", "K", cwd=pj)
+        t.check("unset in project-config-only *.txt refused", rc != 0)
+        t.check("unset leaves project-config-only file untouched", open(f"{pj}/old.txt").read() == "K=1\n")
+
+        # unset goes through the same gate even when the key is absent (no write would happen)
+        os.mkdir(f"{d}/un")
+        open(f"{d}/un/.env.dist", "w").write("A=1\n")
+        os.symlink(".env.dist", f"{d}/un/.env")
+        rc, out = t.envctl("unset", ".env", "ABSENT", cwd=f"{d}/un")
+        t.check("unset via link to unprotected target refused even for an absent key", rc != 0, out)
+
         # symlinked .env keeps its link; the target is updated with its mode
         os.mkdir(f"{d}/ln")
         real, link = f"{d}/ln/real.env", f"{d}/ln/link.env"
