@@ -37,6 +37,7 @@ HELP = ("Use `envctl` instead: envctl ls | keys FILE | has FILE KEY | "
 
 GUARD_DIR = HERE
 USER_SETTINGS = os.path.expanduser("~/.claude/settings")
+PROJECT_SETTINGS = "*/.claude/settings*.json"  # project settings can disable hooks or allow-list tools
 DAH = "disable" "AllHooks"
 
 
@@ -60,7 +61,7 @@ def allow():
 def is_guard_file(path):
     full = os.path.realpath(os.path.expanduser(path))
     return (full.startswith(GUARD_DIR + os.sep) or full.startswith(USER_SETTINGS)
-            or is_config_file(full))
+            or fnmatch.fnmatch(full, PROJECT_SETTINGS) or is_config_file(full))
 
 
 GUARD_MSG = "secret-guard files, its config and user settings are off-limits to the agent. Ask the user to change them."
