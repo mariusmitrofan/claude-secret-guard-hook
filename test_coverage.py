@@ -201,6 +201,22 @@ def test_symlink_paths(base):
     t.check('cat "$PWD/.env" (committed, unchanged) allowed', t.hook("Bash", {"command": 'cat "$PWD/.env"'}, g) == "allow")
 
 
+def test_grep_ignored_only_dir(base):
+    # a dir holding only gitignored files is collapsed by ls-files --directory; it must not recurse forever
+    # (RecursionError -> the hook fails open) next to an untracked protected file
+    g = os.path.join(base, "gl-ignored-only")
+    os.makedirs(g)
+    git(g, "init", "-q")
+    write(f"{g}/.gitignore", "*.log\n")
+    write(f"{g}/logs/a.log", "x\n")
+    write(f"{g}/.env", SECRET)
+    t.check("Grep (git): ignored-only dir next to untracked .env denied",
+            t.hook("Grep", {"pattern": "TOKEN", "path": g}, g) == "deny")
+    os.remove(f"{g}/.env")
+    t.check("Grep (git): ignored-only dir, no secret, allowed",
+            t.hook("Grep", {"pattern": "TOKEN", "path": g}, g) == "allow")
+
+
 def test_tfstate_backup(base):
     d = os.path.join(base, "tfstate")
     name = "terraform.tfstate.1700000000.backup"
@@ -218,6 +234,7 @@ def main():
         test_grep_prescan(d)
         test_grep_git_listing(d)
         test_symlink_paths(d)
+        test_grep_ignored_only_dir(d)
         test_tfstate_backup(d)
     finally:
         shutil.rmtree(d)

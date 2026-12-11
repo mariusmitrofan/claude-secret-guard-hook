@@ -459,6 +459,8 @@ def _grep_prescan(root, cap):
     found, seen = [], len(listing)
     for name in dict.fromkeys(listing):
         full = os.path.join(root, name)
+        if os.path.normpath(full) == root:
+            continue  # "./": a dir collapsed by --directory lists itself; recursing into it never ends
         if name.endswith("/") or (os.path.isdir(full) and not os.path.islink(full)):
             if name.endswith("/") and _git(["check-ignore", "-q", "--", name], root).returncode == 0:
                 continue  # an ignored dir collapsed by --directory
