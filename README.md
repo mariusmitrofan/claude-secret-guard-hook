@@ -83,7 +83,7 @@ Add the following to `~/.claude/settings.json`:
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Bash|Read|Edit|MultiEdit|Write|NotebookEdit|Grep|SendUserFile|mcp__.*",
+        "matcher": "*",
         "hooks": [
           { "type": "command", "command": "python3 ~/.claude/hooks/secret-guard/secret_guard.py" }
         ]
@@ -93,18 +93,35 @@ Add the following to `~/.claude/settings.json`:
 }
 ```
 
-`mcp__.*` sends every MCP tool call through the hook. Without it, an MCP filesystem / shell /
-publishing server can read protected files without any check.
+The `*` matcher sends every tool call through the hook. Any tool can carry a path or a shell
+command (MCP servers, Monitor, WebFetch `file://` URLs, tools added in future Claude Code
+releases), and a fixed list of names misses them. The hook's generic handler routes `command` /
+`code` fields through the Bash rules and checks path-like arguments, and names-only tools (Glob,
+TodoWrite, Agent/Task) are allowed immediately, so the extra cost is one quick python start per
+call.
 
 The hook never auto-approves anything. When it allows a call, your normal permission rules
 still apply.
 
+## Failure behaviour
+
+The hook is a guard against accidents, not a security boundary. It lets a call through when:
+
+- it hits an internal error on a call that does not look secret-related (secret-looking calls
+  are denied on error);
+- `python3` is missing or the hook exits non-zero (Claude Code treats that as a non-blocking
+  error);
+- the hook times out.
+
+Keep `python3` on `PATH`. For hard guarantees use OS-level sandboxing, see the Threat model
+paragraph above.
+
 ## Tests
 
 ```bash
-python3 ~/.claude/hooks/secret-guard/test_secret_guard.py | tail -1   # -> ALL PASSED
+cd ~/.claude/hooks/secret-guard && for t in test_*.py; do python3 "$t" | tail -1; done   # -> ALL PASSED for each
 ```
 
-The tests use throwaway fixtures with fake values and need `git` on `PATH`. They cover the file
-tools, Grep, Bash, credential files, literal CLI secrets, Python / PHP / Node.js / Ruby / Perl
+Each theme has its own test file next to `test_secret_guard.py`. The tests use throwaway
+fixtures with fake values and need `git` on `PATH`. They cover the file tools, Grep, Bash, credential files, literal CLI secrets, Python / PHP / Node.js / Ruby / Perl
 access (inline and through script files), MCP tools, custom config and the git policy.
