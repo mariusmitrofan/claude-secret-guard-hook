@@ -710,7 +710,7 @@ def glob_hits_protected(token, cwd, local):
     if any(fnmatch.fnmatch(n, base) for n in CANONICAL_NAMES):
         return True
     # credential files / custom patterns: look at what the glob really expands to
-    if local and not re.search(r"[$`]", token):
+    if local and not re.search(r"[$`]", HOME_VAR.sub("", PWD_VAR.sub("", token))):  # $PWD / $HOME expand in expand_path
         try:
             hits = globmod.glob(expand_path(normalize(token), cwd))[:2000]
         except (OSError, re.error):
@@ -894,6 +894,37 @@ def recursive_grep_violation(args, cwd, local):
     return None
 
 
+def rg_follow_violation(args, cwd):
+    """Reason `rg -L` / `--follow` would print a secret through a symlink: ripgrep skips hidden files (.env) but
+    follows a visible link (`notes.txt -> .env.local`) into them. Walks the operand directories (cwd if none)."""
+    roots = [r for r in (expand_path(normalize(a), cwd) for a in args if not a.startswith("-")) if os.path.isdir(r)]
+    cap, seen, visited = scan_cap(), 0, set()
+    for root in roots or [cwd]:
+        for dp, dns, fns in os.walk(root, followlinks=True):
+            visited.add(os.path.realpath(dp))
+            dns[:] = [d for d in dns if not d.startswith(".") and os.path.realpath(os.path.join(dp, d)) not in visited]
+            for f in fns:
+                seen += 1
+                if seen > cap:
+                    return "this tree is too large to check for protected secrets files before rg --follow. Use the Grep tool."
+                p = os.path.join(dp, f)
+                if not f.startswith(".") and os.path.islink(p) and resolves_to_secret(p):
+                    return f"rg --follow would print {os.path.relpath(p, cwd)}, a symlink to a protected secrets file. Use the Grep tool."
+    return None
+
+
+def shell_command_string(seg):
+    """The script given to a shell as `sh -c STRING` / `bash -lc STRING` in this segment, or None."""
+    for k, w in enumerate(seg[:-1]):
+        if os.path.basename(w) in SHELLS:
+            for j in range(k + 1, len(seg) - 1):
+                if re.fullmatch(r"-[a-zA-Z]*c[a-zA-Z]*", seg[j]):
+                    return seg[j + 1]
+                if not seg[j].startswith("-"):
+                    break
+    return None
+
+
 def script_of(seg, idx):
     """Script file run by this segment (python x.py, php -f x.php, ./x.sh), or None."""
     prog = os.path.basename(seg[idx])
@@ -1015,6 +1046,9 @@ def bash_violation(raw, cwd, depth=0):
         return GUARD_MSG
 
     local = not NONLOCAL.search(cmd)
+    # `sh -c STRING` runs in this very directory: judge the string as a command of its own unless something else
+    # (cd, ssh, docker, xargs ...) may change where it runs
+    shell_local = not NONLOCAL.search(re.sub(r"(?:^|(?<=[\s;&|(]))(?:sh|bash|zsh)(?=\s|$)", " ", cmd))
     states = _seg_states(segs, cwd)
     for n, seg in enumerate(segs):
         if env_dump(seg):
@@ -1052,6 +1086,14 @@ def bash_violation(raw, cwd, depth=0):
                     f"a private key). Use a narrower pattern or exclude them. {HELP}")
         if prog in ("grep", "egrep", "fgrep") and any(re.match(r"^-[a-zA-Z]*[rR]", t) or t in ("--recursive", "--dereference-recursive") for t in seg):
             r = recursive_grep_violation(seg[idx + 1:], cwd, local)
+            if r:
+                return r
+        if prog == "rg" and local and any(re.match(r"^-[a-zA-Z]*L", t) or t == "--follow" for t in seg[idx + 1:]):
+            r = rg_follow_violation(seg[idx + 1:], cwd)
+            if r:
+                return r
+        if shell_local and (inner := shell_command_string(seg)) is not None:
+            r = bash_violation(inner, cwd, depth + 1)
             if r:
                 return r
         if prog in ("rg", "ag", "ack") and any(t in ("--hidden", "-uu", "-uuu", "--no-ignore", "-u", "-.") for t in seg):
