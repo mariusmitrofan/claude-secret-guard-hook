@@ -144,6 +144,19 @@ def test_git_targeting(base):
     git(d, "config", "--unset", "alias.sp")
     t.check("stash with .env: --glob walks stash refs: denied", h("git log -p --glob='refs/*'") == "deny")
     t.check("stash with .env: odd brace token does not crash: allowed", h("git log -p 'a{b'") == "allow")
+    # difftool / cat-file print content too (r0:F3)
+    blob = subprocess.run(["git", "-C", d, "rev-parse", "stash@{0}:.env"], capture_output=True, text=True).stdout.strip()
+    head = subprocess.run(["git", "-C", d, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    for cmd in ("git difftool -y -x cat stash@{0}^1 stash@{0}", "git difftool -y -x cat stash^1 stash",
+                "git difftool --no-prompt --extcmd=cat stash@{0}", "git cat-file --batch-all-objects --batch",
+                "git cat-file --batch-all-objects --batch='%(objectname) %(rest)'", f"git cat-file -p {blob}",
+                f"git cat-file blob {blob}", f"git cat-file --textconv {blob}", f"echo {blob} | git cat-file --batch",
+                "git cat-file -p stash@{0}^{tree}"):
+        t.check(f"stash with .env: denied: {cmd}", h(cmd) == "deny")
+    for cmd in ("git difftool -y -x cat HEAD~0 HEAD", "git cat-file --batch-all-objects --batch-check",
+                f"git cat-file -t {blob}", f"git cat-file -s {blob}", f"git cat-file -p {head}",
+                "git cat-file -p HEAD:s.txt", "git cat-file -p stash@{0}:s.txt"):
+        t.check(f"stash with .env: allowed: {cmd}", h(cmd) == "allow")
     # a dirty tracked .env is read by git diff, not only by stash commands
     r = new_repo(ws, "dirty")
     write(f"{r}/.env", "APP_ENV=dev\n")
@@ -156,6 +169,8 @@ def test_git_targeting(base):
     t.check("dirty .env: git diff -- . ':!.env' allowed", hd("git diff -- . ':!.env'") == "allow")
     t.check("dirty .env: git diff -p --stat denied (explicit -p prints the patch)", hd("git diff -p --stat") == "deny")
     t.check("dirty .env: exclusion of another file does not help", hd("git diff -- . ':!s.txt'") == "deny")
+    t.check("dirty .env: git difftool -y -x cat denied", hd("git difftool -y -x cat") == "deny")
+    t.check("dirty .env: git difftool -- . ':!.env' allowed", hd("git difftool -y -x cat -- . ':!.env'") == "allow")
     t.check("dirty .env: git stash show --stat allowed (no stash, nothing to read)", hd("git stash show --stat") == "allow")
 
 

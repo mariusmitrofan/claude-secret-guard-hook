@@ -27,7 +27,7 @@ import sys
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
-from common import (CANONICAL_NAMES, KNOWN_TOKENS, ScanTruncated, committed_has_secret, scan_cap,  # noqa: E402
+from common import (CANONICAL_NAMES, _git, KNOWN_TOKENS, ScanTruncated, committed_has_secret, scan_cap,  # noqa: E402
                     dirty_tracked_protected, find_protected, git_config_bool, is_config_file, is_protected, is_secret,
                     is_secret_path, is_strict, load_config, mention_forms, mentioned_protected, resolves_to_secret,
                     rev_in_stash, stash_protected, tracked_clean, trusted_code, ignored_bin_script)
@@ -1014,11 +1014,11 @@ NAME_OPTS = ("--name-only", "--name-status")  # replace the patch, even next to 
 STAT_OPTS = ("--stat", "--shortstat", "--numstat", "--summary", "--raw", "--dirstat", "--compact-summary",
              "--quiet", "--no-patch")  # replace the default patch, but an explicit -p still prints it
 GREP_NAMES = re.compile(r"--name-only|--files-with-matches|--files-without-match|--count|--quiet|-[A-Za-z]*[lLcq][A-Za-z]*")
-PATCH_DEFAULT = {"show", "diff"}  # print a patch unless told otherwise
+PATCH_DEFAULT = {"show", "diff", "difftool"}  # print a patch unless told otherwise
 PATCH_ON_REQUEST = {"log", "whatchanged", "reflog", "diff-tree", "diff-index", "diff-files", "range-diff"}
 CONTENT = {"archive", "format-patch", "fast-export", "blame", "annotate", "grep"}  # always print file content
 STASH_READERS = PATCH_DEFAULT | PATCH_ON_REQUEST | CONTENT
-WORKTREE_READERS = {"diff", "diff-index", "diff-files", "grep"}
+WORKTREE_READERS = {"diff", "diff-index", "diff-files", "grep", "difftool"}
 IMPLICIT_ALL = {"--all", "-g", "--walk-reflogs", "--reflog", "--indexed-objects"}  # walk every ref, stash included
 KNOWN_SUBS = STASH_READERS | {"stash", "status", "add", "commit", "push", "pull", "fetch", "clone", "init", "checkout",
                               "switch", "branch", "merge", "rebase", "reset", "tag", "remote", "config", "rm", "mv",
@@ -1222,12 +1222,27 @@ def _touches_stash(call, opts):
     return any(_rev_stashed(r, [call.repo]) for r in revs)
 
 
+def _reads_blob_by_id(call, opts):
+    """cat-file prints an object named without `REV:path` (a bare blob id/ref, not a stash commit or tree).
+    A stash blob has no id we track, so any such blob (or unreadable object) may be stash content."""
+    for o in [t for t in opts if not t.startswith("-")][:20]:
+        if ":" in o or o in ("blob", "tree", "commit", "tag"):
+            continue  # REV:path is the path rule's; a leading <type> word is not an object
+        try:
+            r = _git(["cat-file", "-t", o], call.repo) if call.repo is not None else None
+        except Exception:
+            r = None
+        if r is None or r.returncode != 0 or r.stdout.strip() == "blob":
+            return True
+    return False
+
+
 def git_call_violation(call):
     """Reason string if this git invocation prints a stash / working-tree change of a protected file."""
     call = _alias(call)
     sub = call.sub
     opts, specs = _split_args(call.args)
-    if call.namespace and (sub in STASH_READERS or sub in ("difftool", "cat-file")):
+    if call.namespace and (sub in STASH_READERS or sub == "cat-file"):
         # refs/stash lives under refs/namespaces/<ns>/ here, so no ref name can be judged: deny outright
         return ("git --namespace / GIT_NAMESPACE hides stash refs from name-based checks; this output could "
                 "reveal secrets files. Drop the namespace.")
@@ -1243,6 +1258,13 @@ def git_call_violation(call):
         else:
             patch = prints_patch(opts, sub in PATCH_DEFAULT)
         touches = None  # decided below, only if the command prints a patch
+    elif sub == "cat-file":
+        batch = [o for o in opts if re.fullmatch(r"--batch(?:-command)?(?:=.*)?", o)]
+        if not batch and any(o in ("-t", "-s", "-e") or o.startswith("--batch-check") for o in opts):
+            return None  # type / size / existence: no content
+        patch = True
+        # --batch reads object names from stdin: unknowable, so it counts as touching the stash
+        touches = bool(batch) or _touches_stash(call, opts) or _reads_blob_by_id(call, opts)
     else:
         return None
     if not patch:
