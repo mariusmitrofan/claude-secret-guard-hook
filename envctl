@@ -44,6 +44,11 @@ def write_lines(path, lines):
     # Write through symlinks (keep the link, update its target) and name the temp file so a
     # leftover still matches the protected *.env pattern.
     real = os.path.realpath(path)
+    # The link name may look protected while its target is not (.env -> .env.dist): refuse,
+    # otherwise the value would land in a readable file.
+    if not is_protected(real):
+        raise UserError(f"{path}: resolves to {real}, which is not a protected secrets file; "
+                        "envctl will not write values there")
     mode = os.stat(real).st_mode & 0o7777 if os.path.exists(real) else 0o600
     d = os.path.dirname(real)
     fd, tmp = tempfile.mkstemp(dir=d, prefix=".envctl-", suffix=".env")

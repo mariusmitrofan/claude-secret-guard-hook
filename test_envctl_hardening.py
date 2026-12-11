@@ -81,6 +81,22 @@ def main():
         t.check("target mode preserved", stat.S_IMODE(os.stat(real).st_mode) == 0o640,
                 oct(stat.S_IMODE(os.stat(real).st_mode)))
 
+        # a protected-looking link to an unprotected target is refused (target would be readable)
+        os.mkdir(f"{d}/lk")
+        tpl = f"{d}/lk/.env.dist"
+        open(tpl, "w").write("DB_PASSWORD=changeme\n")
+        os.symlink(".env.dist", f"{d}/lk/.env")
+        for verb, args in (("set", ("DB_PASSWORD", "--generate")), ("unset", ("DB_PASSWORD",))):
+            rc, out = t.envctl(verb, ".env", *args, cwd=f"{d}/lk")
+            t.check(f"{verb} via .env -> .env.dist link refused", rc != 0, out)
+            t.check(f"{verb} via link leaves template unchanged", open(tpl).read() == "DB_PASSWORD=changeme\n")
+            t.check(f"{verb} via link keeps the link", os.path.islink(f"{d}/lk/.env"))
+        open(f"{d}/lk/notes.txt", "w").write("x\n")
+        os.symlink("notes.txt", f"{d}/lk/x.env")
+        rc, _ = t.envctl("set", "x.env", "K", "--generate", cwd=f"{d}/lk")
+        t.check("set via x.env -> notes.txt link refused", rc != 0)
+        t.check("notes.txt unchanged", open(f"{d}/lk/notes.txt").read() == "x\n")
+
         # temp file name matches a protected pattern
         mod = load_envctl()
         calls = []
