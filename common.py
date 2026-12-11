@@ -189,8 +189,15 @@ def is_strict(path: str) -> bool:
                                    or path.startswith("/proc/"))
 
 
+def _repo(repo):
+    """A repo is a directory, or (directory, git global options) as resolved by secret_guard.parse_git
+    (`git -C DIR --git-dir=... --work-tree=...`)."""
+    return (repo, ()) if isinstance(repo, str) else (repo[0], tuple(repo[1]))
+
+
 def _git(args, cwd):
-    return subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, timeout=3)
+    d, opts = _repo(cwd)
+    return subprocess.run(["git", "-C", d, *opts, *args], capture_output=True, text=True, timeout=3)
 
 
 # Recognizable credentials (subset of gitleaks rules). Used to refuse committed files that break
@@ -302,30 +309,89 @@ def is_secret_path(path: str) -> bool:
     return is_secret(path) or resolves_to_secret(path)
 
 
-def dirty_tracked_protected(cwd: str):
-    """Committed protected files that currently have local changes (shown by git diff/grep)."""
+def dirty_tracked_protected(repo, pathspecs=()):
+    """Committed protected files that currently have local changes (shown by git diff/grep), limited to
+    what the given pathspecs (`-- . ':!.env'`) leave in the output."""
     try:
-        out = _git(["status", "--porcelain", "-z", "--untracked-files=no"], cwd).stdout
+        out = _git(["status", "--porcelain", "-z", "--untracked-files=no", *(["--", *pathspecs] if pathspecs else [])],
+                   repo).stdout
     except Exception:
         return []
     return [e[3:] for e in out.split("\0") if len(e) > 3 and is_protected(e[3:])]
 
 
-def stash_protected(cwd: str):
-    """Protected paths touched by any stash entry (tracked changes and `stash -u` untracked files);
-    `git stash show -p` / `git show stash@{N}` print them. Unreadable stash => treated as protected."""
+@functools.lru_cache(maxsize=None)
+def _stash_commits(d, opts):
+    repo = (d, opts)
     try:
-        refs = _git(["stash", "list", "--format=%gd"], cwd)
+        r = _git(["stash", "list", "--format=%H %T %P"], repo)
+        if r.returncode != 0:
+            return frozenset() if _git(["rev-parse", "--git-dir"], repo).returncode != 0 else None
+        entries = [line.split() for line in r.stdout.splitlines()]  # commit tree base [index [untracked]]
+        ids = {i for e in entries for i in e[:2] + e[3:]}
+        asks = [f"{p}^{{tree}}" for e in entries for p in e[2:]]
+        if asks:
+            r = _git(["rev-parse", *asks], repo)
+            if r.returncode != 0:
+                return None
+            trees, k = r.stdout.split(), 0
+            for e in entries:
+                mine, k = trees[k:k + len(e) - 2], k + len(e) - 2
+                # the index commit of a stash without staged changes has the base's tree: not stash content
+                ids |= {t for t in mine[1:] if t != mine[0]}
+        return frozenset(ids)
+    except Exception:
+        return None
+
+
+def stash_commits(repo):
+    """Object ids that carry stash content: every stash commit, its tree, the index (^2) and untracked-files
+    (^3) commits and their trees. Empty when there is no stash; None when git fails (unknown)."""
+    return _stash_commits(*_repo(repo))
+
+
+def rev_in_stash(repo, rev: str) -> bool:
+    """REV (`stash@{0}`, `refs/stash`, a sha, `stash@{0}^3`, `stash^{tree}`) names stash content.
+    Resolved by object id, not by spelling. Unknown (git failure) counts as yes: callers ask only when a
+    protected path is at stake."""
+    ids = stash_commits(repo)
+    if ids is None:
+        return True
+    if not ids:
+        return False
+    try:
+        r = _git(["rev-parse", "--verify", "-q", rev], repo)
+    except Exception:
+        return True
+    return r.returncode == 0 and r.stdout.strip() in ids
+
+
+def git_config_bool(repo, name: str) -> bool:
+    """Effective boolean value of a git config key (False when unset); True when it cannot be read."""
+    try:
+        r = _git(["config", "--type=bool", "--get", name], repo)
+    except Exception:
+        return True
+    return r.returncode not in (0, 1) or r.stdout.strip() == "true"
+
+
+def stash_protected(repo, pathspecs=()):
+    """Protected paths touched by any stash entry (tracked changes and `stash -u` untracked files) that the
+    pathspecs leave in the output; `git stash show -p` / `git show stash@{N}` print them.
+    Unreadable stash => treated as protected."""
+    try:
+        refs = _git(["stash", "list", "--format=%gd"], repo)
         if refs.returncode != 0:
-            return [] if _git(["rev-parse", "--git-dir"], cwd).returncode != 0 else ["(unreadable stash)"]
+            return [] if _git(["rev-parse", "--git-dir"], repo).returncode != 0 else ["(unreadable stash)"]
         found = []
+        tail = ["--", *pathspecs] if pathspecs else []
         for ref in refs.stdout.split():
             # ref^1 is the base commit, ref^3 (only with -u) holds the untracked files
-            cmds = [["diff", "--name-only", "-z", f"{ref}^1", ref]]
-            if _git(["rev-parse", "--verify", "-q", f"{ref}^3"], cwd).returncode == 0:
-                cmds.append(["ls-tree", "-r", "--name-only", "-z", f"{ref}^3"])
+            cmds = [["diff", "--name-only", "-z", f"{ref}^1", ref, *tail]]
+            if _git(["rev-parse", "--verify", "-q", f"{ref}^3"], repo).returncode == 0:
+                cmds.append(["diff-tree", "--root", "--no-commit-id", "-r", "--name-only", "-z", f"{ref}^3", *tail])
             for args in cmds:
-                out = _git(args, cwd)
+                out = _git(args, repo)
                 if out.returncode != 0:
                     return ["(unreadable stash)"]
                 found += [p for p in out.stdout.split("\0") if p and is_protected(p) and p not in found]

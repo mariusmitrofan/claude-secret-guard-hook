@@ -95,12 +95,77 @@ def test_stash(base):
             t.hook("Bash", {"command": "git show stash@{0}^3:.env.local"}, d2) == "deny")
 
 
+def test_git_targeting(base):
+    """Token-based git parsing: -C / cd / GIT_DIR pick the repository, stash content is found by object id,
+    exemptions must cover every protected file the output would print."""
+    ws = os.path.join(base, "ws")
+    os.makedirs(ws)
+    d = new_repo(ws, "repo")
+    write(f"{d}/.env", "APP_ENV=dev\n")
+    write(f"{d}/s.txt", "one\n")
+    git(d, "add", "-A"); git(d, "commit", "-qm", "init")
+    write(f"{d}/.env", f"APP_ENV=dev\nDB_PASSWORD={t.SENTINEL}\n")
+    write(f"{d}/s.txt", "one\ntwo\n")
+    git(d, "stash")
+    sha = subprocess.run(["git", "-C", d, "rev-parse", "stash@{0}"], capture_output=True, text=True).stdout.strip()
+    w = lambda cmd: t.hook("Bash", {"command": cmd}, ws)
+    h = lambda cmd: t.hook("Bash", {"command": cmd}, d)
+    for cmd in ("git -C repo show stash@{0}", "git -C repo stash show -p", "cd repo && git show stash@{0}",
+                "GIT_DIR=repo/.git git log -p --all", "(cd repo; git stash show -p)",
+                "export GIT_DIR=repo/.git; git log -p --all", "git --git-dir=repo/.git log -p --all",
+                "bash -c 'cd repo && git show stash@{0}'", "git -C repo -c stash.showPatch=1 stash show"):
+        t.check(f"from workspace: denied: {cmd}", w(cmd) == "deny")
+    for cmd in ("git -C repo log --oneline", "git -C repo stash show --stat", "cd repo && git stash list",
+                "git -C nowhere show stash@{0}", "git status", "git --version"):
+        t.check(f"from workspace: allowed: {cmd}", w(cmd) == "allow")
+    # cd target that cannot be known statically: fail closed, but only for output that could print content
+    t.check("cd $VAR: stash show -p denied", w("cd $SOMEWHERE && git stash show -p") == "deny")
+    t.check("cd (no argument): git show stash@{0} denied", h("cd && git show stash@{0}") == "deny")
+    t.check("cd $VAR: git log --oneline allowed", w("cd $SOMEWHERE && git log --oneline") == "allow")
+    for cmd in (f"git show {sha}", "git diff-tree -p stash@{0}", "git cat-file -p stash@{0}:.env",
+                "git format-patch -1 --stdout stash@{0}", "git archive stash@{0}", "git log --all -U3",
+                "git log --all --cc", "git whatchanged -p --all", "git grep DB stash@{0}",
+                "git --no-pager stash show -p", "git -c 'core.pager=less -R' show stash@{0}",
+                "git -c stash.showPatch stash show", "git -c stash.showPatch=2 stash show",
+                "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=stash.showPatch GIT_CONFIG_VALUE_0=true git stash show",
+                "git --config-env=stash.showPatch=V stash show", "git stash show -p; git status --name-only",
+                "git stash show -p -- . ':!s.txt'", "git show 'stash@{0}^{tree}'", "git log -p stash",
+                "git stash list -p", "git log -L1,1:s.txt stash@{0}", f"git show {sha[:10]}",
+                "git -c alias.x='stash show -p' x", "echo `git show stash@{0}`"):
+        t.check(f"stash with .env: denied: {cmd}", h(cmd) == "deny")
+    for cmd in ("git stash show -p -- . ':!.env'", "git stash show --stat", "git stash show", "git log --all --oneline",
+                "git --version", "git show stash@{0}^1", "git show stash@{0}:s.txt", "git stash list",
+                "git log --all --name-only", "git log -p HEAD", "git stash show -p --name-only",
+                "git stash show -p -- . ':(exclude).env'", "git diff-tree stash@{0}", "git grep -l DB stash@{0}",
+                "git commit -m 'git show stash'", "git -c stash.showPatch=false stash show"):
+        t.check(f"stash with .env: allowed: {cmd}", h(cmd) == "allow")
+    git(d, "config", "alias.sp", "stash show -p")
+    t.check("stash with .env: alias from repository config: denied", h("git sp") == "deny")
+    git(d, "config", "--unset", "alias.sp")
+    t.check("stash with .env: --glob walks stash refs: denied", h("git log -p --glob='refs/*'") == "deny")
+    t.check("stash with .env: odd brace token does not crash: allowed", h("git log -p 'a{b'") == "allow")
+    # a dirty tracked .env is read by git diff, not only by stash commands
+    r = new_repo(ws, "dirty")
+    write(f"{r}/.env", "APP_ENV=dev\n")
+    git(r, "add", "-A"); git(r, "commit", "-qm", "init")
+    write(f"{r}/.env", f"APP_ENV=dev\nDB_PASSWORD={t.SENTINEL}\n")
+    hd = lambda cmd: t.hook("Bash", {"command": cmd}, r)
+    t.check("dirty .env: git --no-pager diff denied", hd("git --no-pager diff") == "deny")
+    t.check("dirty .env: git -C dirty diff from the parent denied", w("git -C dirty diff") == "deny")
+    t.check("dirty .env: git diff --stat allowed", hd("git diff --stat") == "allow")
+    t.check("dirty .env: git diff -- . ':!.env' allowed", hd("git diff -- . ':!.env'") == "allow")
+    t.check("dirty .env: git diff -p --stat denied (explicit -p prints the patch)", hd("git diff -p --stat") == "deny")
+    t.check("dirty .env: exclusion of another file does not help", hd("git diff -- . ':!s.txt'") == "deny")
+    t.check("dirty .env: git stash show --stat allowed (no stash, nothing to read)", hd("git stash show --stat") == "allow")
+
+
 def main():
     d = tempfile.mkdtemp(prefix="sg-git-policy-")
     try:
         os.environ["SECRET_GUARD_CONFIG"] = f"{d}/sg-config.json"
         test_byte_exact(d)
         test_stash(d)
+        test_git_targeting(d)
     finally:
         shutil.rmtree(d)
     print(f"\n{'ALL PASSED' if not t.fails else f'{t.fails} FAILED'}")

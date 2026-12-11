@@ -15,6 +15,7 @@ Threat model: accidental exposure by a cooperative agent (cat .env while debuggi
 debug:container --parameters, docker inspect ...). A determined adversary can evade
 string matching; use OS-level sandboxing / not having secrets on disk for that.
 """
+import collections
 import fnmatch
 import glob as globmod
 import json
@@ -27,9 +28,9 @@ import sys
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
 from common import (CANONICAL_NAMES, KNOWN_TOKENS, committed_has_secret,  # noqa: E402
-                    dirty_tracked_protected, find_protected, is_config_file, is_protected, is_secret, is_secret_path,
-                    is_strict, load_config, mention_forms, mentioned_protected, resolves_to_secret, stash_protected,
-                    tracked_clean, trusted_code, ignored_bin_script)
+                    dirty_tracked_protected, find_protected, git_config_bool, is_config_file, is_protected, is_secret,
+                    is_secret_path, is_strict, load_config, mention_forms, mentioned_protected, resolves_to_secret,
+                    rev_in_stash, stash_protected, tracked_clean, trusted_code, ignored_bin_script)
 
 HELP = ("Use `envctl` instead: envctl ls | keys FILE | has FILE KEY | "
         "set FILE KEY VALUE|--generate|--stdin|--from-env VAR | copy SRC KEY DST | unset FILE KEY. "
@@ -429,16 +430,23 @@ def _strip_opt(w):
     return w.split("=", 1)[1] if w.startswith("-") and "=" in w else w
 
 
-def word_is_secret(word, prog, cwd, local):
-    """A token mentioning a protected name: is it a secret file (vs a clean committed one / not a file)?"""
+def _rev_stashed(rev, repos):
+    """REV names stash content in any candidate repository (by object id; by name when the repo is unknown)."""
+    return any(bool(STASH_REV.fullmatch(rev)) if r is None else rev_in_stash(r, rev) for r in repos)
+
+
+def word_is_secret(word, prog, cwd, local, repos=None):
+    """A token mentioning a protected name: is it a secret file (vs a clean committed one / not a file)?
+    repos: the repositories a git command may run in (see _git_calls); default is cwd."""
     w = normalize(word).lstrip("<>")
     if prog == "git" and re.match(r"^[^:\s]+:[^\s]", w):
         # git show REV:path -> committed content (policy: no real secrets) - unless it visibly holds one.
         # A stash holds uncommitted work, so REV=stash@{N} is as good as reading the file.
         rev, path = w.split(":", 1)
-        if STASH_REV.fullmatch(rev) and is_protected(path):
+        repos = repos or [cwd]
+        if is_protected(path) and _rev_stashed(rev, repos):
             return True
-        return local and committed_has_secret(w, cwd)
+        return local and committed_has_secret(w, repos[-1] or cwd)
     names = mentioned_protected(w, cwd)
     if any(is_strict(n) for n in names):
         if not local or " " in w:
@@ -608,7 +616,8 @@ def bash_violation(raw, cwd, depth=0):
         return GUARD_MSG
 
     local = not NONLOCAL.search(cmd)
-    for seg in segs:
+    states = _seg_states(segs, cwd)
+    for n, seg in enumerate(segs):
         if env_dump(seg):
             return f"this prints environment variables (which hold secrets from .env / env_file). {HELP}"
         prog, idx = program_of(seg)
@@ -623,8 +632,9 @@ def bash_violation(raw, cwd, depth=0):
         skip = {k for k, t in enumerate(seg) if mentioned_protected(normalize(t), cwd)
                 and (creates_new_file(t, seg, k, prog, cwd, local) or credential_use(seg, k, prog))}
         words = [t for k, t in enumerate(seg) if k not in skip and t in words]
+        repos = [c.repo for c in _git_calls(seg, *states[n])] if prog == "git" else None
         secret_words = [w for w in words if mentioned_protected(normalize(w), cwd)
-                        and word_is_secret(w, prog, cwd, local)]
+                        and word_is_secret(w, prog, cwd, local, repos)]
         if secret_words:
             names = sorted({n for w in secret_words for n in mentioned_protected(normalize(w), cwd)})
             return f"command touches protected secrets file(s): {', '.join(names)}. {HELP}"
@@ -656,69 +666,297 @@ def bash_violation(raw, cwd, depth=0):
                         return (f"{r}. Unreviewed scripts may not read secrets; use envctl, or ask the user to "
                                 f"review and run it (`! {prog} {script}`).")
 
-    # git diff / git grep / stash show read the WORKING TREE: only a problem when a committed
-    # protected file has local changes. git show / log -p only show committed content.
-    if GIT_WORKTREE.search(cmd) and not GIT_SAFE.search(cmd):
-        dirty = dirty_tracked_protected(cwd)
-        if dirty and not re.search(r":(?:!|\^|\(exclude[^)]*\))", raw):
+    return git_violation(raw, cwd)
+
+
+# ------------------------------------------------------------------ git policy
+# `git diff` / `git grep` read the WORKING TREE (a problem when a committed protected file has local
+# changes); a stash holds uncommitted changes (and `stash -u` untracked files), so commands that print
+# its content leak protected files even when the working tree is clean. Both are decided per git
+# invocation from its shlex tokens: which repository it targets, which subcommand, what it prints.
+
+GIT_VALUE_OPTS = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env", "--attr-source"}
+GIT_PATHSPEC_OPTS = {"--literal-pathspecs", "--glob-pathspecs", "--noglob-pathspecs", "--icase-pathspecs"}
+STASH_REV = re.compile(r"(?:refs/)?stash(?:@\{[^}\s]*\})?(?:[\^~]\d*)*")  # by name: only for an unknown repo
+SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "eval"}
+UNKNOWN = object()  # a config value that cannot be known statically (--config-env=K=VAR with VAR unset)
+GitCall = collections.namedtuple("GitCall", "repo sub args cfg cfg_unknown")
+
+PATCH_OPT = re.compile(r"-[pu]|-c|--cc|-U\d*|--unified(?:=.*)?|--patch(?:-with-(?:stat|raw))?|-L.*"
+                       r"|--word-diff(?:=.*)?|--color-words(?:=.*)?|--binary")
+NAME_OPTS = ("--name-only", "--name-status")  # replace the patch, even next to -p
+STAT_OPTS = ("--stat", "--shortstat", "--numstat", "--summary", "--raw", "--dirstat", "--compact-summary",
+             "--quiet", "--no-patch")  # replace the default patch, but an explicit -p still prints it
+GREP_NAMES = re.compile(r"--name-only|--files-with-matches|--files-without-match|--count|--quiet|-[A-Za-z]*[lLcq][A-Za-z]*")
+PATCH_DEFAULT = {"show", "diff"}  # print a patch unless told otherwise
+PATCH_ON_REQUEST = {"log", "whatchanged", "reflog", "diff-tree", "diff-index", "diff-files", "range-diff"}
+CONTENT = {"archive", "format-patch", "fast-export", "blame", "annotate", "grep"}  # always print file content
+STASH_READERS = PATCH_DEFAULT | PATCH_ON_REQUEST | CONTENT
+WORKTREE_READERS = {"diff", "diff-index", "diff-files", "grep"}
+IMPLICIT_ALL = {"--all", "-g", "--walk-reflogs", "--reflog", "--indexed-objects"}  # walk every ref, stash included
+KNOWN_SUBS = STASH_READERS | {"stash", "status", "add", "commit", "push", "pull", "fetch", "clone", "init", "checkout",
+                              "switch", "branch", "merge", "rebase", "reset", "tag", "remote", "config", "rm", "mv",
+                              "restore", "ls-files", "ls-tree", "rev-parse", "rev-list", "describe", "clean",
+                              "cherry-pick", "revert", "worktree", "submodule", "apply", "am", "cat-file"}
+
+
+def _dir_join(base, p):
+    """Directory p resolved against base; None when it cannot be known statically ($VAR, glob, `-`, `+N`)."""
+    if not p or p == "-" or p.startswith("+") or re.search(r"[$`*?\[]", p):
+        return None
+    p = os.path.expanduser(p)
+    if base is None and not os.path.isabs(p):
+        return None
+    return os.path.normpath(os.path.join(base or "/", p))
+
+
+def _cd_target(seg, base):
+    """(is_cd, directory after the segment). cd/pushd/popd without a static argument => unknown (None)."""
+    prog, idx = program_of(seg)
+    if prog not in ("cd", "pushd", "popd"):
+        return False, base
+    args = [a for a in seg[idx + 1:] if a not in ("--", "-P", "-L", "-e", "-@")]
+    return True, (None if prog == "popd" or not args else _dir_join(base, args[0]))
+
+
+def _exported(seg):
+    """Variables a segment sets for the later ones: `export A=b`, `A=b` on its own."""
+    words = seg[1:] if seg and seg[0] == "export" else seg
+    pairs = [re.match(r"^([A-Za-z_]\w*)=(.*)$", w, re.S) for w in words]
+    return {m.group(1): m.group(2) for m in pairs if m} if all(pairs) else {}
+
+
+def _seg_states(segs, cwd):
+    """Per segment: (directories it may run in, exported variables). A cd/pushd moves later segments there;
+    earlier directories stay candidates because `(cd x; ...)` and pipelines run cd in a subshell."""
+    out, bases, cur, env = [], [cwd], cwd, {}
+    for seg in segs:
+        out.append((list(bases), dict(env)))
+        moved, cur = _cd_target(seg, cur)
+        if moved and cur not in bases:
+            bases.append(cur)
+        env.update(_exported(seg))
+    return out
+
+
+def _git_start(seg):
+    """(index of the `git` word, inline env assignments before it), or None when seg is not a git command."""
+    env, i = {}, 0
+    while i < len(seg):
+        m = re.match(r"^([A-Za-z_]\w*)=(.*)$", seg[i], re.S)
+        if m:
+            env[m.group(1)] = m.group(2)
+        elif not (seg[i] in PREFIXES or seg[i] == "env" or (i and seg[i - 1] == "env" and seg[i].startswith("-"))):
+            break
+        i += 1
+    return (i, env) if i < len(seg) and os.path.basename(seg[i]) == "git" else None
+
+
+def _env_config(env):
+    """Config entries given through GIT_CONFIG_COUNT/KEY_n/VALUE_n and GIT_CONFIG_PARAMETERS, in order."""
+    out = []
+    for j in range(min(int(env["GIT_CONFIG_COUNT"]) if env.get("GIT_CONFIG_COUNT", "").isdigit() else 0, 64)):
+        if env.get(f"GIT_CONFIG_KEY_{j}"):
+            out.append((env[f"GIT_CONFIG_KEY_{j}"].lower(), env.get(f"GIT_CONFIG_VALUE_{j}", "")))
+    try:
+        entries = shlex.split(env.get("GIT_CONFIG_PARAMETERS", ""))
+    except ValueError:
+        entries = []
+    for e in entries:
+        k, eq, v = e.partition("=")
+        out.append((k.lower(), v if eq else None))
+    return out
+
+
+def parse_git(seg, base, exported=None):
+    """GitCall for a segment that runs git from directory `base`, else None. Walks the global options
+    (-C, -c, --git-dir, --work-tree, --config-env, --no-pager ...) and the GIT_* environment to find the
+    repository, the subcommand, its arguments and the inline config. repo is None when it is not statically
+    known; otherwise (directory, git options) as understood by common._git."""
+    start = _git_start(seg)
+    if not start:
+        return None
+    i, inline = start
+    env = {k: v for k, v in os.environ.items() if k.startswith("GIT_")}
+    env.update(exported or {}); env.update(inline)
+    cfg = _env_config(env)
+    # config files redirected / HOME changed in this command: the repository's own config is not what git reads
+    cfg_unknown = any(k in {**(exported or {}), **inline} for k in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG", "HOME", "XDG_CONFIG_HOME"))
+    git_dir, work_tree, flags, i = env.get("GIT_DIR"), env.get("GIT_WORK_TREE"), [], i + 1
+    while i < len(seg) and seg[i].startswith("-"):
+        name, eq, val = seg[i].partition("=")
+        if seg[i] in ("-C", "-c") or (name in GIT_VALUE_OPTS and not eq):
+            name, val, i = seg[i], seg[i + 1] if i + 1 < len(seg) else "", i + 1
+        if name == "-C":
+            base = _dir_join(base, val)
+        elif name == "-c":
+            k, eq, v = val.partition("=")
+            cfg.append((k.lower(), v if eq else None))
+        elif name == "--config-env":
+            k, _, var = val.partition("=")
+            cfg.append((k.lower(), env.get(var, os.environ.get(var, UNKNOWN))))
+        elif name == "--git-dir":
+            git_dir = val
+        elif name == "--work-tree":
+            work_tree = val
+        elif name in GIT_PATHSPEC_OPTS:
+            flags.append(name)
+        i += 1
+    opts = tuple(([f"--git-dir={git_dir}"] if git_dir else []) + ([f"--work-tree={work_tree}"] if work_tree else []) + flags)
+    static = base is not None and not any(re.search(r"[$`*?\[]", o) for o in opts)
+    return GitCall((base, opts) if static else None, seg[i] if i < len(seg) else None, seg[i + 1:], cfg, cfg_unknown)
+
+
+def _git_calls(seg, bases, exported):
+    """parse_git for every directory the segment may run in."""
+    return [c for b in bases if (c := parse_git(seg, b, exported))]
+
+
+def _git_bool(v):
+    """git's boolean parse of a config value: no value => true, empty => false, numbers by value."""
+    if v is None or v is UNKNOWN:
+        return True
+    v = v.strip().lower()
+    return v in ("true", "yes", "on") or bool(re.fullmatch(r"[+-]?\d+[kmg]?", v) and int(v.rstrip("kmg")) != 0)
+
+
+def _show_patch(call):
+    """`git stash show` prints a patch by default if stash.showPatch is set (inline -c / env win over config files)."""
+    for name, val in reversed(call.cfg):
+        if name == "stash.showpatch":
+            return _git_bool(val)
+    return call.cfg_unknown or call.repo is None or git_config_bool(call.repo, "stash.showPatch")
+
+
+def _alias(call):
+    """Expand `git <alias>` (inline -c alias.X=... or the repository's config) to the real subcommand."""
+    for _ in range(3):
+        if call.sub is None or call.sub in KNOWN_SUBS:
+            break
+        value = next((v for k, v in reversed(call.cfg) if k == f"alias.{call.sub}"), None)
+        if value is None and call.repo is not None:
+            try:
+                value = subprocess.run(["git", "-C", call.repo[0], *call.repo[1], "config", "--get", f"alias.{call.sub}"],
+                                       capture_output=True, text=True, timeout=3).stdout.strip() or None
+            except Exception:
+                value = None
+        if not value or value.startswith("!"):
+            break
+        try:
+            words = shlex.split(value)
+        except ValueError:
+            break
+        if not words:
+            break
+        call = call._replace(sub=words[0], args=words[1:] + call.args)
+    return call
+
+
+def _split_args(args):
+    """(options and revisions, pathspecs). Pathspecs follow `--`; magic ones (':!x', ':(exclude)x') count without it.
+    `**/` in front of a name is read as 'any directory, or none' (the README's example form)."""
+    if "--" in args:
+        k = args.index("--")
+        opts, specs = args[:k], args[k + 1:]
+    else:
+        specs = [a for a in args if re.match(r"^:(?:[!^]|\()", a)]
+        opts = [a for a in args if a not in specs]
+    return opts, specs + [m.group(1) + m.group(2) for a in specs for m in [re.match(r"^(:(?:[!^]|\(exclude[^)]*\)))\*\*/(.*)$", a)] if m]
+
+
+def prints_patch(opts, default):
+    """Does the command print file content as a patch? Name lists win over -p; stats replace the patch only
+    when no explicit -p/-U/--cc asks for it."""
+    if any(o in NAME_OPTS for o in opts):
+        return False
+    if any(PATCH_OPT.fullmatch(o) for o in opts):
+        return True
+    return default and not any(o.startswith(STAT_OPTS) or o == "-s" for o in opts)
+
+
+def _rev_parts(tok, sub):
+    """Revisions named by one argument: `A..B`, `^A`, `A^!`; `REV:path` is left to the path rule
+    (word_is_secret) for show/cat-file/blame/grep, where it names one blob or tree listing."""
+    m = re.match(r"((?:[^:{]|\{[^}]*\})*)(?::(.*))?$", tok, re.S)
+    rev, path = (m.group(1), m.group(2)) if m else (tok, None)  # unbalanced `{`: whole token is the rev
+    if path is not None and sub in ("show", "cat-file", "blame", "annotate", "grep"):
+        return []
+    parts = [re.sub(r"\^[!@]$", "", p.lstrip("^")) for p in re.split(r"\.{2,3}", rev)]
+    return [p for p in parts if p and not p.startswith("-")]
+
+
+def _touches_stash(call, opts):
+    """The command reads stash content: names a stash commit/tree (resolved by id), or walks every ref."""
+    if any(o in IMPLICIT_ALL or o.startswith("--glob") for o in opts):
+        return True
+    revs = [p for t in opts if not t.startswith("-") for p in _rev_parts(t, call.sub)][:20]
+    return any(_rev_stashed(r, [call.repo]) for r in revs)
+
+
+def git_call_violation(call):
+    """Reason string if this git invocation prints a stash / working-tree change of a protected file."""
+    call = _alias(call)
+    sub = call.sub
+    opts, specs = _split_args(call.args)
+    if sub == "stash":
+        words = [o for o in opts if not o.startswith("-")]
+        action = words[0] if words else "push"
+        if action not in ("show", "list"):
+            return None
+        patch, touches = prints_patch(opts, _show_patch(call) if action == "show" else False), True
+    elif sub in STASH_READERS:
+        if sub in CONTENT:
+            patch = not (sub == "grep" and any(GREP_NAMES.fullmatch(o) for o in opts))
+        else:
+            patch = prints_patch(opts, sub in PATCH_DEFAULT)
+        touches = None  # decided below, only if the command prints a patch
+    else:
+        return None
+    if not patch:
+        return None
+    if sub in WORKTREE_READERS:
+        dirty = ["(unknown repository)"] if call.repo is None else dirty_tracked_protected(call.repo, specs)
+        if dirty:
             return (f"committed secrets file(s) with local changes: {', '.join(dirty[:5])}; this output could "
                     "reveal them. Append exclusions, e.g.: -- . ':!**/.env*' ':!**/parameters*.yml' "
                     "(or use --stat / --name-only).")
-    return stash_violation(cmd, raw, cwd)
-
-
-# global options that may precede the git subcommand: -C/-c/--git-dir/... <arg>, --no-pager, --git-dir=x, -p
-_GIT_OPTS = r"(?:(?:-C|-c|--git-dir|--work-tree|--namespace|--exec-path)\s+\S+\s+|--\S+\s+|-[pP]\s+)*"
-GIT_WORKTREE = re.compile(r"\bgit\s+" + _GIT_OPTS + r"(?:diff|grep|stash\s+show)\b")
-GIT_SAFE = re.compile(r"--(?:stat|name-only|name-status|shortstat|numstat|summary)\b")
-
-# A stash holds uncommitted changes (and `stash -u` untracked files): commands that print its content
-# leak protected files even when the working tree is clean.
-_GIT = r"\bgit\s+" + _GIT_OPTS
-_REST = r"[^|;&\n]*"
-_PATCH = r"(?:\s-p\b|\s-u\b|--patch\b)"
-STASH_REV = re.compile(r"(?:refs/)?stash(?:@\{[^}\s]*\})?(?:[\^~]\d*)*")
-_STASH_REF = r"(?<![\w/.-])(?:refs/)?stash(?:@\{[^}\s]*\})?(?:[\^~]\d*)*(?![\w:@{/^~]|\.[A-Za-z])"
-STASH_SHOW = re.compile(_GIT + r"stash\s+show\b" + _REST)
-STASH_PRINTS = re.compile(
-    _GIT + r"(?:show|diff)\b" + _REST + _STASH_REF
-    + r"|" + _GIT + r"(?:log|reflog)\b(?=" + _REST + _PATCH + r")(?=" + _REST
-    + r"(?:--all\b|\s-g\b|--walk-reflogs\b|" + _STASH_REF + r"))")
-STASH_NAMES = re.compile(r"--name-(?:only|status)\b")
-
-
-def stash_patch_shown(cmd, cwd):
-    """`git stash show` prints a patch with -p/--patch, or by default if stash.showPatch is set."""
-    m = STASH_SHOW.search(cmd)
-    if not m:
-        return False
-    if re.search(_PATCH, m.group(0)):
-        return True
-    if GIT_SAFE.search(m.group(0)):
-        return False
-    inline = re.findall(r"""(?i)\s-c\s+["']?stash\.showpatch=([^\s"']*)""", m.group(0))
-    if inline:  # `git -c stash.showPatch=...` overrides the repository config
-        return inline[-1].lower() in ("true", "yes", "on", "1")
-    try:
-        return subprocess.run(["git", "-C", cwd, "config", "--get", "stash.showPatch"], capture_output=True,
-                              text=True, timeout=3).stdout.strip().lower() in ("true", "yes", "on", "1")
-    except Exception:
-        return True
-
-
-def stash_violation(cmd, raw, cwd):
-    """Command prints stash content while the stash touches protected files."""
-    if not (STASH_PRINTS.search(cmd) or stash_patch_shown(cmd, cwd)):
-        return None
-    # --stat etc. replace the patch, but combined with an explicit -p they still print it
-    safe = STASH_NAMES if re.search(_PATCH, cmd) else GIT_SAFE
-    if safe.search(cmd) or re.search(r":(?:!|\^|\(exclude[^)]*\))", raw):
-        return None
-    files = stash_protected(cwd)
-    if files:
-        return (f"stash entries touch secrets file(s): {', '.join(files[:5])}; this output could reveal them. "
-                "Use --stat / --name-only, or append exclusions, e.g.: -- . ':!**/.env*'.")
+    if touches is None:
+        touches = _touches_stash(call, opts)
+    if touches:
+        files = ["(unknown repository)"] if call.repo is None else stash_protected(call.repo, specs)
+        if files:
+            return (f"stash entries touch secrets file(s): {', '.join(files[:5])}; this output could reveal them. "
+                    "Use --stat / --name-only, or append exclusions, e.g.: -- . ':!**/.env*'.")
     return None
+
+
+def _git_walk(segs, bases, depth):
+    for seg, (cands, env) in zip(segs, _seg_states(segs, bases[0])):
+        cands = bases + [b for b in cands if b not in bases]
+        for call in _git_calls(seg, cands, env):
+            r = git_call_violation(call)
+            if r:
+                return r
+        # git inside a quoted string: bash -c 'cd repo && git show stash@{0}', eval "..."
+        for w in seg if program_of(seg)[0] in SHELLS else ():
+            if depth < 2 and re.search(r"\s", w) and "git" in w:
+                try:
+                    inner = list(segments(tokenize(w.replace("`", " ; "))))
+                except ValueError:
+                    continue
+                r = _git_walk(inner, cands, depth + 1)
+                if r:
+                    return r
+    return None
+
+
+def git_violation(raw, cwd, depth=0):
+    """Reason string if a git command in `raw` would print a stash or a dirty working-tree change of a protected file."""
+    try:
+        segs = list(segments(tokenize(raw.replace("`", " ; "))))
+    except ValueError:
+        return None
+    return _git_walk(segs, [cwd], depth)
 
 
 def check_bash(ti, cwd):
