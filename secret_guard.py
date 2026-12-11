@@ -667,12 +667,14 @@ def bash_violation(raw, cwd, depth=0):
     return stash_violation(cmd, raw, cwd)
 
 
-GIT_WORKTREE = re.compile(r"\bgit\s+(?:-C\s+\S+\s+)?(?:diff|grep|stash\s+show)\b")
+# global options that may precede the git subcommand: -C/-c/--git-dir/... <arg>, --no-pager, --git-dir=x, -p
+_GIT_OPTS = r"(?:(?:-C|-c|--git-dir|--work-tree|--namespace|--exec-path)\s+\S+\s+|--\S+\s+|-[pP]\s+)*"
+GIT_WORKTREE = re.compile(r"\bgit\s+" + _GIT_OPTS + r"(?:diff|grep|stash\s+show)\b")
 GIT_SAFE = re.compile(r"--(?:stat|name-only|name-status|shortstat|numstat|summary)\b")
 
 # A stash holds uncommitted changes (and `stash -u` untracked files): commands that print its content
 # leak protected files even when the working tree is clean.
-_GIT = r"\bgit\s+(?:-C\s+\S+\s+)?"
+_GIT = r"\bgit\s+" + _GIT_OPTS
 _REST = r"[^|;&\n]*"
 _PATCH = r"(?:\s-p\b|\s-u\b|--patch\b)"
 STASH_REV = re.compile(r"(?:refs/)?stash(?:@\{[^}\s]*\})?(?:[\^~]\d*)*")
@@ -694,6 +696,9 @@ def stash_patch_shown(cmd, cwd):
         return True
     if GIT_SAFE.search(m.group(0)):
         return False
+    inline = re.findall(r"""(?i)\s-c\s+["']?stash\.showpatch=([^\s"']*)""", m.group(0))
+    if inline:  # `git -c stash.showPatch=...` overrides the repository config
+        return inline[-1].lower() in ("true", "yes", "on", "1")
     try:
         return subprocess.run(["git", "-C", cwd, "config", "--get", "stash.showPatch"], capture_output=True,
                               text=True, timeout=3).stdout.strip().lower() in ("true", "yes", "on", "1")

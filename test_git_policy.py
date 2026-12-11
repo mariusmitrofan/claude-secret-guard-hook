@@ -68,6 +68,21 @@ def test_stash(base):
     t.check("stash.showPatch=true: plain stash show denied", h("git stash show") == "deny")
     t.check("stash.showPatch=true: stash show --stat allowed", h("git stash show --stat") == "allow")
     git(d, "config", "--unset", "stash.showPatch")
+    # other global options before the subcommand must not hide it (r0:F4)
+    for cmd in ("git --no-pager stash show -p", "git --no-pager show stash@{0}",
+                "git -c core.pager=cat show stash@{0}", "git -c stash.showPatch=true stash show",
+                "git -c 'stash.showPatch=true' stash show", "git --no-pager -c stash.showPatch=yes stash show",
+                "git --git-dir=.git --no-pager diff stash@{0}", "git -C . --no-pager log -p --all",
+                "git -p show stash@{0}", "git --git-dir .git show refs/stash:.env"):
+        t.check(f"global options: denied: {cmd}", h(cmd) == "deny")
+    for cmd in ("git --no-pager stash show --stat", "git --no-pager stash list", "git --no-pager show HEAD:.env",
+                "git -c core.pager=cat stash show", "git -c stash.showPatch=false stash show",
+                "git --no-pager show stash@{0}:src.txt"):
+        t.check(f"global options: allowed: {cmd}", h(cmd) == "allow")
+    git(d, "config", "stash.showPatch", "true")
+    t.check("global options: -c stash.showPatch=false overrides config: allowed",
+            h("git -c stash.showPatch=false stash show") == "allow")
+    git(d, "config", "--unset", "stash.showPatch")
     # untracked file saved with `stash -u` lives in the ^3 commit
     d2 = new_repo(base, "stash-u")
     write(f"{d2}/src.txt", "hello\n")
