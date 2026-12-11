@@ -251,7 +251,7 @@ CLI_PRINTS = [
      "this prints a Google Cloud token / secret"),
     (r"\baz\b[^;&|]*\b(?:account\s+get-access-token|keyvault\s+secret\s+(?:show|download))\b", "this prints an Azure token / secret"),
     (r"\bvault\s+(?:-\S+\s+)*(?:kv\s+get|read|print\s+token)\b", "this prints Vault secrets / tokens"),
-    (r"\bsops\b[^;&|]*(?:\s-d\b|--decrypt\b|\sdecrypt\b)", "sops decrypt prints the secrets"),
+    (r"\bsops\b[^;&|]*(?:\s-d\b|--decrypt\b|\sdecrypt\b|\sexec-(?:env|file)\b)", "sops decrypt prints the secrets"),
     (r"(?<![\w./-])op\s+read\b", "op read prints the secret"),
     (r"\bartisan\s+config:show\b|\bdiffsettings\b|\bcredentials:show\b", "this prints framework configuration / credentials"),
     (r"(?<![\w./-])ps[ \t]+(?:[a-zA-Z]+[ \t]+)*?[a-zA-Z]*e[a-zA-Z]*(?=\s|$|[;&|)])", "`ps e` shows every process's environment"),

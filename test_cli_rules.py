@@ -34,7 +34,8 @@ DENY = [
     "az account get-access-token", "az keyvault secret show --name x --vault-name v",
     # secret managers
     "vault kv get secret/x", "vault read secret/x", "vault print token", "sops -d secrets.yaml",
-    "sops --decrypt secrets.yaml", "op read op://vault/item/field",
+    "sops --decrypt secrets.yaml", "sops exec-env secrets.yaml env",
+    "sops exec-file secrets.yaml \"cat {}\"", "op read op://vault/item/field",
     # frameworks
     "php artisan config:show database", "python manage.py diffsettings", "rails credentials:show",
     "bin/rails credentials:show",
