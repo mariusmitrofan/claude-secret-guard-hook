@@ -315,9 +315,9 @@ OPS = {"|", "||", "&&", ";", "&", "\n", "|&", ";;", "(", ")"}
 SHELLS = {"sh", "bash", "zsh", "dash", "ash"}
 EXECERS = {"docker", "docker-compose", "podman", "kubectl", "ssh"}
 WRITE_HINTS = re.compile(
-    r"(?:>|\bsed\s+-i|(?:^|[\s;&|(])(?:cp|mv|rm|ln|tee|chmod|chown|truncate|install|perl|jq|python\d?(?:\.\d+)?)(?=\s|$))")
+    r"(?:>|\bsed\s+-i|(?:^|[\s;&|(])(?:cp|mv|rm|rsync|ln|tee|chmod|chown|truncate|install|perl|jq|python\d?(?:\.\d+)?)(?=\s|$))")
 GUARD_PATHS = re.compile(r"hooks/secret-guard|\.claude/settings|\.config/secret-guard|\.secret-guard\.json"
-                         r"|(?:^|[\s/\"'=])\.claude(?=[\s\"';&|)]|$)")  # bare .claude dir: moving/linking it moves its settings
+                         r"|(?:^|[\s/\"'=])\.claude/?(?=[\s\"';&|)]|$)")  # bare .claude dir: moving/linking it moves its settings
 # When present, relative paths in the command may not refer to the host's cwd.
 NONLOCAL = re.compile(r"(?:^|[\s;&|(])(?:cd|pushd|docker|docker-compose|podman|kubectl|ssh|scp|rsync|sh|bash|zsh|xargs)(?=\s|$)|\bgit\s+-C\b")
 

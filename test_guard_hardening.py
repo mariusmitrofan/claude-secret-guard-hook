@@ -46,9 +46,10 @@ def settings_path_tests(d):
     t.check("Write via symlinked .claude dir to settings.local.json denied",
             t.hook("Write", {"file_path": os.path.join(proj, ".claude", "settings.local.json"), "content": "{}"}, proj) == "deny")
     for cmd in ("echo '{}' > .claude/settings.local.json", "cp x.json .claude/settings.json", "mv .claude x",
-                "ln -s ../evil .claude", "rm -rf .claude"):
+                "ln -s ../evil .claude", "rm -rf .claude", "rm -rf .claude/", "mv .claude/ x",
+                "rsync -a x/ .claude/"):
         t.check(f"Bash {cmd!r} denied", t.hook("Bash", {"command": cmd}, proj) == "deny")
-    for cmd in ("cat .claude/settings.json", "ls .claude"):
+    for cmd in ("cat .claude/settings.json", "ls .claude", "ls .claude/"):
         t.check(f"Bash {cmd!r} allowed", t.hook("Bash", {"command": cmd}, proj) == "allow")
     other = os.path.join(base, "some", "other.json")
     key = '{"disable\\u0041llHooks": true}'
