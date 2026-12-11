@@ -210,6 +210,35 @@ def test_unknown_repo(base):
         t.check(f"unknown repo: allowed: {cmd}", h(cmd) == "allow")
 
 
+def test_unresolvable(base):
+    """r0:F5: a revision, subcommand or alias that cannot be resolved statically is judged as if it might be the
+    stash: content-printing git denies when a stash holds a protected file (or the worktree is dirty)."""
+    d = new_repo(base, "unres")
+    write(f"{d}/.env", "APP_ENV=dev\n")
+    git(d, "add", "-A"); git(d, "commit", "-qm", "WIP on init")
+    h = lambda cmd: t.hook("Bash", {"command": cmd}, d)
+    clean = h("git show $(git rev-parse HEAD)")
+    t.check("no stash: git show $(git rev-parse HEAD) allowed", clean == "allow")
+    t.check("no stash: git show ':/WIP on' allowed", h("git show ':/WIP on'") == "allow")
+    t.check("no stash: xargs git show allowed", h("git log --format=%H | xargs git show") == "allow")
+    write(f"{d}/.env", f"APP_ENV=dev\nDB_PASSWORD={t.SENTINEL}\n")
+    git(d, "stash")
+    for cmd in ("git show $(git rev-parse stash@{0})", "git show `git rev-parse stash@{0}`",
+                'git show "$(git rev-parse stash@{0})"', "S=$(git rev-parse stash); git show $S",
+                "git stash list --format=%H | xargs git show", "git stash list --format=%H | xargs -n1 git show",
+                "git stash list --format=%H | xargs -I{} git show {}", "git stash list --format=%gd | xargs -r git -C . diff",
+                "X=show; git $X stash@{0}", "git -c 'alias.y=!git show stash@{0}' y",
+                "git show ':/WIP on'", "git log -p :/WIP", "git diff HEAD :/WIP", "git log -p ^:/nothing :/WIP",
+                "bash -c 'git show $(git rev-parse stash@{0})'", "git archive `git rev-parse stash`",
+                "git log $(git rev-parse HEAD) -p", "git log \"$(git rev-parse HEAD)\" -p", "cd . && git log `git rev-parse HEAD`^ -p"):
+        t.check(f"unresolvable rev with stash: denied: {cmd}", h(cmd) == "deny")
+    for cmd in ("git show $(git rev-parse HEAD) -- . ':!.env'", "git log --oneline $(git rev-parse HEAD)",
+                "git show $(git rev-parse stash@{0}) --stat", "git show --name-only `git rev-parse HEAD`",
+                "echo $(git rev-parse HEAD)", "git status", "git stash list --format=%H | xargs echo",
+                "git show ':/WIP on' --stat"):
+        t.check(f"unresolvable rev with stash: allowed: {cmd}", h(cmd) == "allow")
+
+
 def main():
     d = tempfile.mkdtemp(prefix="sg-git-policy-")
     try:
@@ -219,6 +248,7 @@ def main():
         test_git_targeting(d)
         test_namespace(d)
         test_unknown_repo(d)
+        test_unresolvable(d)
     finally:
         shutil.rmtree(d)
     print(f"\n{'ALL PASSED' if not t.fails else f'{t.fails} FAILED'}")

@@ -1006,7 +1006,8 @@ GIT_PATHSPEC_OPTS = {"--literal-pathspecs", "--glob-pathspecs", "--noglob-pathsp
 STASH_REV = re.compile(r"(?:refs/)?stash(?:@\{[^}\s]*\})?(?:[\^~]\d*)*")  # by name: only for an unknown repo
 SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "eval"}
 UNKNOWN = object()  # a config value that cannot be known statically (--config-env=K=VAR with VAR unset)
-GitCall = collections.namedtuple("GitCall", "repo sub args cfg cfg_unknown namespace")
+ARG_FEEDERS = {"xargs", "parallel", "find"}  # run git with arguments (revisions) supplied at run time
+GitCall = collections.namedtuple("GitCall", "repo sub args cfg cfg_unknown namespace fed", defaults=(False,))
 
 PATCH_OPT = re.compile(r"-[pu]|-c|--cc|-U\d*|--unified(?:=.*)?|--patch(?:-with-(?:stat|raw))?|-L.*"
                        r"|--word-diff(?:=.*)?|--color-words(?:=.*)?|--binary")
@@ -1066,7 +1067,8 @@ def _seg_states(segs, cwd):
 
 
 def _git_start(seg):
-    """(index of the `git` word, inline env assignments before it), or None when seg is not a git command."""
+    """(index of the `git` word, inline env assignments before it, git's arguments come from a pipe/xargs),
+    or None when seg is not a git command."""
     env, i = {}, 0
     while i < len(seg):
         m = re.match(r"^([A-Za-z_]\w*)=(.*)$", seg[i], re.S)
@@ -1075,7 +1077,10 @@ def _git_start(seg):
         elif not (seg[i] in PREFIXES or seg[i] == "env" or (i and seg[i - 1] == "env" and seg[i].startswith("-"))):
             break
         i += 1
-    return (i, env) if i < len(seg) and os.path.basename(seg[i]) == "git" else None
+    fed = i < len(seg) and os.path.basename(seg[i]) in ARG_FEEDERS  # xargs [opts] git ..., find -exec git ...
+    if fed:
+        i = next((j for j in range(i + 1, len(seg)) if os.path.basename(seg[j]) == "git"), len(seg))
+    return (i, env, fed) if i < len(seg) and os.path.basename(seg[i]) == "git" else None
 
 
 def _env_config(env):
@@ -1102,7 +1107,7 @@ def parse_git(seg, base, exported=None):
     start = _git_start(seg)
     if not start:
         return None
-    i, inline = start
+    i, inline, fed = start
     env = {k: v for k, v in os.environ.items() if k.startswith("GIT_")}
     env.update(exported or {}); env.update(inline)
     cfg = _env_config(env)
@@ -1133,7 +1138,7 @@ def parse_git(seg, base, exported=None):
         i += 1
     opts = tuple(([f"--git-dir={git_dir}"] if git_dir else []) + ([f"--work-tree={work_tree}"] if work_tree else []) + flags)
     static = base is not None and not any(re.search(r"[$`*?\[]", o) for o in opts)
-    return GitCall((base, opts) if static else None, seg[i] if i < len(seg) else None, seg[i + 1:], cfg, cfg_unknown, namespace)
+    return GitCall((base, opts) if static else None, seg[i] if i < len(seg) else None, seg[i + 1:], cfg, cfg_unknown, namespace, fed)
 
 
 def _git_calls(seg, bases, exported):
@@ -1169,7 +1174,9 @@ def _alias(call):
                                        capture_output=True, text=True, timeout=3).stdout.strip() or None
             except Exception:
                 value = None
-        if not value or value.startswith("!"):
+        if value and value.startswith("!"):
+            return call._replace(sub="!" + call.sub)  # a shell alias runs anything: judged as an unknown subcommand
+        if not value:
             break
         try:
             words = shlex.split(value)
@@ -1214,10 +1221,20 @@ def _rev_parts(tok, sub):
     return [p for p in parts if p and not p.startswith("-")]
 
 
+UNRESOLVED_REV = re.compile(r"(?:^|\.\.|\^):/")  # $VAR / $(cmd) / `cmd`, or `:/message` (searches every ref)
+
+
 def _touches_stash(call, opts):
-    """The command reads stash content: names a stash commit/tree (resolved by id), or walks every ref."""
-    if any(o in IMPLICIT_ALL or o.startswith("--glob") for o in opts):
+    """The command reads stash content: names a stash commit/tree (resolved by id), or walks every ref.
+    A revision that cannot be resolved statically ($VAR, $(cmd), `:/text`) or arguments fed in at run time
+    (xargs) may be the stash, so they count."""
+    if call.fed or any(o in IMPLICIT_ALL or o.startswith("--glob") for o in opts):
         return True
+    for t in (t for t in opts if not t.startswith("-")):
+        # for show/cat-file/... `REV:path` is the path rule's, so only REV can be an unresolved revision
+        rev = t.split(":", 1)[0] if call.sub in ("show", "cat-file", "blame", "annotate", "grep") else t
+        if re.search(r"[$`]", rev) or UNRESOLVED_REV.search(t):
+            return True
     revs = [p for t in opts if not t.startswith("-") for p in _rev_parts(t, call.sub)][:20]
     return any(_rev_stashed(r, [call.repo]) for r in revs)
 
@@ -1242,7 +1259,9 @@ def git_call_violation(call):
     call = _alias(call)
     sub = call.sub
     opts, specs = _split_args(call.args)
-    if call.namespace and (sub in STASH_READERS or sub == "cat-file"):
+    # `git $X ...`, `git $(cmd) ...`, a shell alias (`!cmd`): the subcommand is only known at run time
+    unknown_sub = bool(sub) and (sub.startswith("!") or bool(re.search(r"[$`]", sub)))
+    if call.namespace and (sub in STASH_READERS or sub == "cat-file" or unknown_sub):
         # refs/stash lives under refs/namespaces/<ns>/ here, so no ref name can be judged: deny outright
         return ("git --namespace / GIT_NAMESPACE hides stash refs from name-based checks; this output could "
                 "reveal secrets files. Drop the namespace.")
@@ -1258,6 +1277,8 @@ def git_call_violation(call):
         else:
             patch = prints_patch(opts, sub in PATCH_DEFAULT)
         touches = None  # decided below, only if the command prints a patch
+    elif unknown_sub:
+        patch, touches = True, True  # it may be any content printer, reading anything
     elif sub == "cat-file":
         batch = [o for o in opts if re.fullmatch(r"--batch(?:-command)?(?:=.*)?", o)]
         if not batch and any(o in ("-t", "-s", "-e") or o.startswith("--batch-check") for o in opts):
@@ -1269,7 +1290,7 @@ def git_call_violation(call):
         return None
     if not patch:
         return None
-    if sub in WORKTREE_READERS:
+    if sub in WORKTREE_READERS or unknown_sub:
         dirty = ["(unknown repository)"] if call.repo is None else dirty_tracked_protected(call.repo, specs)
         if dirty:
             return (f"committed secrets file(s) with local changes: {', '.join(dirty[:5])}; this output could "
@@ -1287,6 +1308,55 @@ def git_call_violation(call):
     return None
 
 
+def _subst_end(text, i):
+    """Index just past the command substitution whose body starts at i (after `$(`), or None if unbalanced."""
+    depth, quote = 1, None
+    while i < len(text):
+        c = text[i]
+        if c == "\\" and quote != "'":
+            i += 1
+        elif quote:
+            quote = None if c == quote else quote
+        elif c in "'\"":
+            quote = c
+        elif c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return None
+
+
+def _hoist_substitutions(text):
+    """`$(cmd)` and `cmd` outside single quotes become one word `$_SG` where they stand, and the bodies run as
+    commands of their own after it. Without this the shell-style split would cut the enclosing command at the
+    substitution and drop its remaining arguments (`git log $(git rev-parse stash) -p`)."""
+    out, inner, i, quote = [], [], 0, None
+    while i < len(text):
+        c = text[i]
+        if c == "\\" and quote != "'":
+            out.append(text[i:i + 2]); i += 2; continue
+        if quote == "'":
+            quote = None if c == "'" else quote
+        elif c in "'\"":
+            quote = None if quote == c else (quote or c)
+        elif c == "$" and text[i + 1:i + 2] == "(":
+            end = _subst_end(text, i + 2)
+            if end is not None:
+                inner.append(text[i + 2:end - 1]); out.append("$_SG"); i = end; continue
+        elif c == "`":
+            end = i + 1
+            while end < len(text) and text[end] != "`":
+                end += 2 if text[end] == "\\" else 1
+            if end < len(text):
+                inner.append(text[i + 1:end]); out.append("$_SG"); i = end + 1; continue
+        out.append(c)
+        i += 1
+    return " ; ".join(["".join(out)] + [_hoist_substitutions(x) for x in inner])
+
+
 def _git_walk(segs, bases, depth):
     for seg, (cands, env) in zip(segs, _seg_states(segs, bases[0])):
         cands = bases + [b for b in cands if b not in bases]
@@ -1298,7 +1368,7 @@ def _git_walk(segs, bases, depth):
         for w in seg if program_of(seg)[0] in SHELLS else ():
             if depth < 2 and re.search(r"\s", w) and "git" in w:
                 try:
-                    inner = list(segments(tokenize(w.replace("`", " ; "))))
+                    inner = list(segments(tokenize(_hoist_substitutions(w))))
                 except ValueError:
                     continue
                 r = _git_walk(inner, cands, depth + 1)
@@ -1310,7 +1380,7 @@ def _git_walk(segs, bases, depth):
 def git_violation(raw, cwd, depth=0):
     """Reason string if a git command in `raw` would print a stash or a dirty working-tree change of a protected file."""
     try:
-        segs = list(segments(tokenize(raw.replace("`", " ; "))))
+        segs = list(segments(tokenize(_hoist_substitutions(raw))))
     except ValueError:
         return None
     return _git_walk(segs, [cwd], depth)
